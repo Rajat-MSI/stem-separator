@@ -27,7 +27,12 @@ from PySide6.QtWidgets import (
 
 from stem_separator.audio.ingestion import AudioIngestionError, ingest_audio
 from stem_separator.audio.mixer import AudioPlayer, MultiTrackMixer
+from stem_separator.audio.practice import (
+    analyze_bpm_and_key,
+    transpose_key_label,
+)
 from stem_separator.config import APP_NAME, AppConfig
+from stem_separator.core.extras import ChordSegment, detect_chords
 from stem_separator.core.hardware import ComputeDevice, detect_compute_device
 from stem_separator.core.separator import (
     SeparationCancelledError,
@@ -38,6 +43,7 @@ from stem_separator.core.separator import (
 from stem_separator.models.presets import DEFAULT_PRESET_KEY, PRESETS
 from stem_separator.ui.theme import DARK_QSS
 from stem_separator.ui.widgets import (
+    ChordCloudPanel,
     DropZoneWidget,
     GlowArtWidget,
     ProcessingWidget,
@@ -164,7 +170,19 @@ class SeparationWorker(QThread):
                 preset_key=self.preset_key,
                 on_progress=lambda p: self.progress.emit(p),
             )
-            self.finished_ok.emit(result)
+            # Detect BPM, key, and chords during processing so they are ready immediately
+            bpm: Optional[float] = None
+            key: Optional[str] = None
+            chords: list[ChordSegment] = []
+            try:
+                self.progress.emit(
+                    SeparationProgress(96.0, result.elapsed_seconds, None, "Analyzing tempo, key, and chords...")
+                )
+                bpm, key = analyze_bpm_and_key(track.cached_wav_path)
+                chords = detect_chords(track.cached_wav_path)
+            except Exception:
+                pass
+            self.finished_ok.emit((result, track.cached_wav_path, bpm, key, chords))
         except SeparationCancelledError:
             self.cancelled.emit()
         except (AudioIngestionError, Exception) as exc:
@@ -174,8 +192,11 @@ class SeparationWorker(QThread):
 class MainWindow(QMainWindow):
     """Main desktop shell for the offline AI stem separation platform."""
 
+    _analysis_ready = Signal(object, object, object)
+
     def __init__(self, config: Optional[AppConfig] = None) -> None:
         super().__init__()
+        self._analysis_ready.connect(self._on_analysis_ready)
         self.config = config or AppConfig()
         self.device = detect_compute_device()
         self.mixer = MultiTrackMixer(sample_rate=self.config.sample_rate)
@@ -184,6 +205,13 @@ class MainWindow(QMainWindow):
         self._worker: Optional[SeparationWorker] = None
         self._stem_strips: list[StemStripWidget] = []
         self._seeking = False
+        self._base_key: Optional[str] = None
+        self._base_bpm: Optional[float] = None
+        self._semitones: int = 0
+        self._tempo_rate: float = 1.0
+        self._chords: list[ChordSegment] = []
+        self._chord_cloud_signature: tuple[object, ...] = ()
+        self._last_active_chord: str = ""
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(create_app_icon())
@@ -192,8 +220,8 @@ class MainWindow(QMainWindow):
             | Qt.WindowType.WindowMinimizeButtonHint
             | Qt.WindowType.WindowCloseButtonHint
         )
-        self.resize(1180, 760)
-        self.setMinimumSize(920, 620)
+        self.resize(1240, 840)
+        self.setMinimumSize(960, 680)
         self.setStyleSheet(DARK_QSS)
 
         self._build_ui()
@@ -399,6 +427,94 @@ class MainWindow(QMainWindow):
         t_layout.addWidget(self.seek_slider, stretch=1)
         main_layout.addWidget(self.transport_bar)
 
+        # Practice controls bar: Scale Identifier, Scale Changer, Tempo Changer, Chord Identifier
+        self.practice_bar = QFrame()
+        self.practice_bar.setObjectName("TransportBar")
+        self.practice_bar.setVisible(False)
+        p_layout = QHBoxLayout(self.practice_bar)
+        p_layout.setContentsMargins(14, 6, 14, 6)
+        p_layout.setSpacing(14)
+
+        # Key / Scale identifier + semitone changer
+        self.key_label = QLabel("Key: —")
+        self.key_label.setStyleSheet(
+            "font-size: 13px; font-weight: 600; color: #eef1f6; background: transparent;"
+        )
+        self.key_down_btn = QPushButton("−")
+        self.key_down_btn.setFixedSize(28, 26)
+        self.key_down_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.key_down_btn.setStyleSheet("padding: 0px; font-weight: 600;")
+        self.key_down_btn.clicked.connect(lambda: self._adjust_key(-1))
+
+        self.key_shift_label = QLabel("0 st")
+        self.key_shift_label.setFixedWidth(40)
+        self.key_shift_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.key_shift_label.setObjectName("Muted")
+
+        reset_icon = make_ui_icon("reset", "#cbd5e1", 15)
+
+        self.key_up_btn = QPushButton("+")
+        self.key_up_btn.setFixedSize(28, 26)
+        self.key_up_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.key_up_btn.setStyleSheet("padding: 0px; font-weight: 600;")
+        self.key_up_btn.clicked.connect(lambda: self._adjust_key(1))
+
+        self.key_reset_btn = QPushButton()
+        self.key_reset_btn.setIcon(reset_icon)
+        self.key_reset_btn.setIconSize(QSize(15, 15))
+        self.key_reset_btn.setFixedSize(28, 26)
+        self.key_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.key_reset_btn.setToolTip("Reset key")
+        self.key_reset_btn.setStyleSheet("padding: 0px;")
+        self.key_reset_btn.clicked.connect(self._reset_key)
+
+        # Tempo / Speed slider + multiplier
+        self.tempo_label = QLabel("Tempo: —")
+        self.tempo_label.setStyleSheet(
+            "font-size: 13px; font-weight: 600; color: #eef1f6; background: transparent;"
+        )
+        self.tempo_slider = QSlider(Qt.Orientation.Horizontal)
+        self.tempo_slider.setRange(50, 200)
+        self.tempo_slider.setValue(100)
+        self.tempo_slider.setFixedWidth(150)
+        self.tempo_slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tempo_slider.valueChanged.connect(self._on_tempo_slider_changed)
+
+        self.tempo_rate_label = QLabel("1.00×")
+        self.tempo_rate_label.setFixedWidth(48)
+        self.tempo_rate_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.tempo_rate_label.setObjectName("Muted")
+
+        self.tempo_reset_btn = QPushButton()
+        self.tempo_reset_btn.setIcon(reset_icon)
+        self.tempo_reset_btn.setIconSize(QSize(15, 15))
+        self.tempo_reset_btn.setFixedSize(28, 26)
+        self.tempo_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tempo_reset_btn.setToolTip("Reset tempo")
+        self.tempo_reset_btn.setStyleSheet("padding: 0px;")
+        self.tempo_reset_btn.clicked.connect(self._reset_tempo)
+
+        # Chords button opening the floating cloud panel
+        self.chords_btn = QPushButton("Chords: —")
+        self.chords_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chords_btn.setStyleSheet("font-weight: 600; color: #a78bfa; padding: 6px 14px;")
+        self.chords_btn.clicked.connect(self._toggle_chord_cloud)
+        self.chord_cloud = ChordCloudPanel(self)
+
+        p_layout.addWidget(self.key_label)
+        p_layout.addWidget(self.key_down_btn)
+        p_layout.addWidget(self.key_shift_label)
+        p_layout.addWidget(self.key_up_btn)
+        p_layout.addWidget(self.key_reset_btn)
+        p_layout.addSpacing(16)
+        p_layout.addWidget(self.tempo_label)
+        p_layout.addWidget(self.tempo_slider)
+        p_layout.addWidget(self.tempo_rate_label)
+        p_layout.addWidget(self.tempo_reset_btn)
+        p_layout.addStretch(1)
+        p_layout.addWidget(self.chords_btn)
+        main_layout.addWidget(self.practice_bar)
+
         # Stems scroll area
         self.stems_scroll = QScrollArea()
         self.stems_scroll.setWidgetResizable(True)
@@ -450,20 +566,34 @@ class MainWindow(QMainWindow):
     def _on_new_track(self) -> None:
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
+        self.chord_cloud.hide()
         self.processing_card.stop()
         self.processing_card.setVisible(False)
         self.player.stop()
+        self.player.tempo_rate = 1.0
+        self.player.pitch_semitones = 0
+        self._semitones = 0
+        self._tempo_rate = 1.0
+        self.tempo_slider.blockSignals(True)
+        self.tempo_slider.setValue(100)
+        self.tempo_slider.blockSignals(False)
+        self._base_key = None
+        self._base_bpm = None
+        self._chords = []
+        self._chord_cloud_signature = ()
+        self._last_active_chord = ""
         self.mixer.clear()
         self._clear_stem_strips()
         self._selected_file = None
         self.play_btn.setEnabled(False)
-        self.play_btn.setText("Play")
+        self.play_btn.setIcon(self._play_icon)
         self.stop_btn.setEnabled(False)
         self.seek_slider.setEnabled(False)
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(False)
         self.cancel_btn.setVisible(False)
         self.mixer_header.setVisible(False)
+        self.practice_bar.setVisible(False)
         self.transport_bar.setVisible(False)
         self._switch_to_page(0)
 
@@ -493,6 +623,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
         self.cancel_btn.setVisible(False)
         self.status_label.setVisible(False)
+        self.practice_bar.setVisible(False)
         self.transport_bar.setVisible(False)
         self._switch_to_page(1)
 
@@ -537,7 +668,16 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(int(progress.percent))
         self.processing_card.update_from_backend(progress.percent, progress.message)
 
-    def _on_separation_done(self, result: SeparationResult) -> None:
+    def _on_separation_done(self, payload: object) -> None:
+        bpm: Optional[float] = None
+        key: Optional[str] = None
+        chords: list[ChordSegment] = []
+        if isinstance(payload, tuple) and len(payload) == 5:
+            result, cached_wav_path, bpm, key, chords = payload
+        elif isinstance(payload, tuple) and len(payload) == 2:
+            result, cached_wav_path = payload
+        else:
+            result, cached_wav_path = payload, self._selected_file
         self.processing_card.stop()
         self.processing_card.setVisible(False)
         self.header.setVisible(False)
@@ -550,6 +690,21 @@ class MainWindow(QMainWindow):
         self.mixer_header.setVisible(True)
         self.stems_scroll.setVisible(True)
         self.transport_bar.setVisible(True)
+        self.practice_bar.setVisible(True)
+        self._semitones = 0
+        self._tempo_rate = 1.0
+        self.player.pitch_semitones = 0
+        self.player.tempo_rate = 1.0
+        self.tempo_slider.blockSignals(True)
+        self.tempo_slider.setValue(100)
+        self.tempo_slider.blockSignals(False)
+        self._base_key = key
+        self._base_bpm = bpm
+        self._chords = chords
+        self._chord_cloud_signature = ()
+        self._last_active_chord = ""
+        self._refresh_practice_labels()
+        self._update_active_chord(0.0)
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.setVisible(False)
         self.progress_bar.setVisible(False)
@@ -557,6 +712,8 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(100)
         self.status_label.setVisible(False)
         self._load_stems_into_mixer(result.stems)
+        if bpm is None and key is None and cached_wav_path is not None:
+            self._start_analysis_background(Path(cached_wav_path))
 
     def _on_separation_failed(self, message: str) -> None:
         self.processing_card.stop()
@@ -588,11 +745,119 @@ class MainWindow(QMainWindow):
 
     def _clear_stem_strips(self) -> None:
         self._stem_strips.clear()
-        while self.stems_layout.count() > 1:
+        while self.stems_layout.count() > 0:
             item = self.stems_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+
+    def _adjust_key(self, delta: int) -> None:
+        self._semitones = max(-12, min(12, self._semitones + delta))
+        self.player.pitch_semitones = self._semitones
+        self._refresh_practice_labels()
+        self._update_active_chord(self.player.position_seconds)
+
+    def _reset_key(self) -> None:
+        if self._semitones == 0:
+            return
+        self._semitones = 0
+        self.player.pitch_semitones = 0
+        self._refresh_practice_labels()
+        self._update_active_chord(self.player.position_seconds)
+
+    def _on_tempo_slider_changed(self, value: int) -> None:
+        self._tempo_rate = round(value / 100.0, 2)
+        self.player.tempo_rate = self._tempo_rate
+        self._refresh_practice_labels()
+
+    def _reset_tempo(self) -> None:
+        self._tempo_rate = 1.0
+        self.player.tempo_rate = 1.0
+        self.tempo_slider.blockSignals(True)
+        self.tempo_slider.setValue(100)
+        self.tempo_slider.blockSignals(False)
+        self._refresh_practice_labels()
+
+    def _on_analysis_ready(self, bpm: object, key: object, chords: object) -> None:
+        self._base_bpm = bpm  # type: ignore[assignment]
+        self._base_key = key  # type: ignore[assignment]
+        self._chords = chords  # type: ignore[assignment]
+        self._chord_cloud_signature = ()
+        self._last_active_chord = ""
+        self._refresh_practice_labels()
+        self._update_active_chord(self.player.position_seconds)
+
+    def _toggle_chord_cloud(self) -> None:
+        if self.chord_cloud.isVisible():
+            self.chord_cloud.hide()
+            return
+        self.chord_cloud.adjustSize()
+        pos = self.chords_btn.mapToGlobal(self.chords_btn.rect().bottomRight())
+        pos.setX(pos.x() - self.chord_cloud.width())
+        pos.setY(pos.y() + 6)
+        self.chord_cloud.move(pos)
+        self.chord_cloud.show()
+
+    def _refresh_practice_labels(self) -> None:
+        if self._base_key:
+            display_key = transpose_key_label(self._base_key, self._semitones)
+            self.key_label.setText(f"Key: {display_key}")
+        else:
+            self.key_label.setText("Key: —")
+        sign = "+" if self._semitones > 0 else ""
+        self.key_shift_label.setText(f"{sign}{self._semitones} st")
+
+        if self._base_bpm is not None:
+            scaled_bpm = round(self._base_bpm * self._tempo_rate, 1)
+            self.tempo_label.setText(f"Tempo: {scaled_bpm} BPM")
+        else:
+            self.tempo_label.setText("Tempo: —")
+        self.tempo_rate_label.setText(f"{self._tempo_rate:.2f}×")
+
+    def _update_active_chord(self, pos_seconds: float) -> None:
+        if not self._chords:
+            if self._chord_cloud_signature != ("empty",):
+                self._chord_cloud_signature = ("empty",)
+                self._last_active_chord = ""
+                self.chords_btn.setText("Chords: —")
+                self.chord_cloud.set_chords([], "")
+            return
+        active = self._chords[0].chord
+        for seg in self._chords:
+            if seg.start_seconds <= pos_seconds < seg.end_seconds:
+                active = seg.chord
+                break
+        if self._semitones != 0:
+            active = transpose_key_label(active, self._semitones)
+
+        sig = (self._semitones, tuple(c.chord for c in self._chords))
+        if sig != self._chord_cloud_signature:
+            self._chord_cloud_signature = sig
+            all_chords = [
+                transpose_key_label(c.chord, self._semitones) if self._semitones else c.chord
+                for c in self._chords
+            ]
+            self.chord_cloud.set_chords(all_chords, active)
+            self._last_active_chord = active
+            self.chords_btn.setText(f"Chords: {active}")
+        elif active != self._last_active_chord:
+            self._last_active_chord = active
+            self.chords_btn.setText(f"Chords: {active}")
+            self.chord_cloud.set_active_chord(active)
+
+    def _start_analysis_background(self, wav_path: Path) -> None:
+        import threading
+
+        def _worker() -> None:
+            try:
+                bpm, key = analyze_bpm_and_key(wav_path)
+                chords = detect_chords(wav_path)
+                self._analysis_ready.emit(bpm, key, chords)
+            except Exception:
+                # librosa is optional; gracefully leave placeholders if not installed
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _load_preview_mixer(self, preset_key: str = "6-stem") -> None:
         """Populate the mixer UI directly with mock waveforms for instant UI preview."""
@@ -614,6 +879,26 @@ class MainWindow(QMainWindow):
         self.mixer_header.setVisible(True)
         self.stems_scroll.setVisible(True)
         self.transport_bar.setVisible(True)
+        self.practice_bar.setVisible(True)
+        self._base_key = "A minor"
+        self._base_bpm = 120.0
+        self._semitones = 0
+        self._tempo_rate = 1.0
+        self.player.pitch_semitones = 0
+        self.player.tempo_rate = 1.0
+        self.tempo_slider.blockSignals(True)
+        self.tempo_slider.setValue(100)
+        self.tempo_slider.blockSignals(False)
+        self._chords = [
+            ChordSegment(0.0, 4.0, "Am"),
+            ChordSegment(4.0, 8.0, "F"),
+            ChordSegment(8.0, 12.0, "C"),
+            ChordSegment(12.0, 16.0, "G"),
+        ]
+        self._chord_cloud_signature = ()
+        self._last_active_chord = ""
+        self._refresh_practice_labels()
+        self._update_active_chord(0.0)
 
         preset = PRESETS.get(preset_key, PRESETS[DEFAULT_PRESET_KEY])
         rng = np.random.default_rng(42)
@@ -626,7 +911,7 @@ class MainWindow(QMainWindow):
             strip.set_waveform_peaks(peaks)
             strip.set_playhead_progress(0.28)
             self._stem_strips.append(strip)
-            self.stems_layout.insertWidget(self.stems_layout.count() - 1, strip)
+            self.stems_layout.addWidget(strip)
 
         self.play_btn.setEnabled(True)
         self.stop_btn.setEnabled(True)
@@ -657,7 +942,7 @@ class MainWindow(QMainWindow):
             strip.pan_changed.connect(self.mixer.set_pan)
             strip.seek_requested.connect(self._on_waveform_seek)
             self._stem_strips.append(strip)
-            self.stems_layout.insertWidget(self.stems_layout.count() - 1, strip)
+            self.stems_layout.addWidget(strip)
 
         has_audio = self.mixer.num_frames > 0
         self.play_btn.setEnabled(has_audio)
@@ -694,6 +979,8 @@ class MainWindow(QMainWindow):
         duration = self.mixer.duration_seconds
         pos = self.player.position_seconds
         self.time_label.setText(f"{_format_time(pos)} / {_format_time(duration)}")
+        if self._chords:
+            self._update_active_chord(pos)
         if not self._seeking and duration > 0:
             ratio = pos / duration
             self.seek_slider.setValue(int(ratio * 1000))

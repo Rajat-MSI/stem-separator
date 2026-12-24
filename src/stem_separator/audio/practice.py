@@ -122,8 +122,107 @@ def time_stretch_and_pitch_shift(
     return np.asarray(out, dtype=np.float32)
 
 
+def _build_atempo_chain(factor: float) -> str:
+    """Build FFmpeg atempo filter chain (each stage must be in [0.5, 2.0])."""
+    stages: list[str] = []
+    remaining = float(factor)
+    while remaining > 2.0:
+        stages.append("atempo=2.0")
+        remaining /= 2.0
+    while remaining < 0.5:
+        stages.append("atempo=0.5")
+        remaining /= 0.5
+    stages.append(f"atempo={remaining:.6f}")
+    return ",".join(stages)
+
+
+def transform_audio_ffmpeg(
+    audio: np.ndarray,
+    sample_rate: int = 44100,
+    rate: float = 1.0,
+    semitones: int = 0,
+) -> np.ndarray:
+    """High-quality pitch-shift and tempo-change via bundled FFmpeg (no rubberband binary needed)."""
+    import subprocess
+    import tempfile
+
+    import soundfile as sf  # type: ignore[import-untyped]
+
+    from stem_separator.audio.ingestion import find_ffmpeg
+
+    clamped_rate = max(0.5, min(2.0, float(rate)))
+    clamped_semi = max(-12, min(12, int(semitones)))
+    if clamped_rate == 1.0 and clamped_semi == 0:
+        return np.asarray(audio, dtype=np.float32)
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return time_stretch_and_pitch_shift(audio, sample_rate, clamped_rate, clamped_semi)
+
+    pitch_factor = 2.0 ** (clamped_semi / 12.0)
+    tempo_compensation = clamped_rate / pitch_factor
+    new_sr = int(round(sample_rate * pitch_factor))
+    filters = f"asetrate={new_sr},aresample={sample_rate},{_build_atempo_chain(tempo_compensation)}"
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as in_tmp:
+        in_path = Path(in_tmp.name)
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as out_tmp:
+        out_path = Path(out_tmp.name)
+
+    try:
+        sf.write(str(in_path), np.asarray(audio, dtype=np.float32), sample_rate, subtype="FLOAT")
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-i", str(in_path), "-af", filters, "-c:a", "pcm_f32le", str(out_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != 0 or not out_path.exists():
+            raise RuntimeError(f"FFmpeg DSP transform failed: {(proc.stderr or '').strip()}")
+        out_data, _ = sf.read(str(out_path), dtype="float32", always_2d=True)
+        return out_data
+    finally:
+        in_path.unlink(missing_ok=True)
+        out_path.unlink(missing_ok=True)
+
+
+# Krumhansl-Kessler tonal hierarchy profiles for major and minor keys
+_KK_MAJOR_PROFILE = np.array(
+    [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88],
+    dtype=np.float64,
+)
+_KK_MINOR_PROFILE = np.array(
+    [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17],
+    dtype=np.float64,
+)
+
+
+def estimate_key_from_chroma(chroma_mean: np.ndarray) -> str:
+    """Estimate musical key (major or minor) via Krumhansl-Kessler profile correlation."""
+    vec = np.asarray(chroma_mean, dtype=np.float64)
+    if vec.shape != (12,) or float(np.std(vec)) <= 1e-8:
+        return "C major"
+
+    best_score = -2.0
+    best_key = "C major"
+    for root in range(12):
+        maj_score = float(np.corrcoef(vec, np.roll(_KK_MAJOR_PROFILE, root))[0, 1])
+        if maj_score > best_score:
+            best_score = maj_score
+            best_key = f"{NOTE_NAMES[root]} major"
+
+        min_score = float(np.corrcoef(vec, np.roll(_KK_MINOR_PROFILE, root))[0, 1])
+        if min_score > best_score:
+            best_score = min_score
+            best_key = f"{NOTE_NAMES[root]} minor"
+
+    return best_key
+
+
 def analyze_bpm_and_key(wav_path: str | Path) -> tuple[float, Optional[str]]:
-    """Detect average BPM and estimated musical key locally using librosa (SRS FR-4.1)."""
+    """Detect average BPM and estimated musical key (major/minor) using librosa (SRS FR-4.1)."""
     try:
         import librosa  # type: ignore[import-untyped]
     except ImportError as exc:
@@ -131,10 +230,11 @@ def analyze_bpm_and_key(wav_path: str | Path) -> tuple[float, Optional[str]]:
             "librosa is required for BPM/key detection. Install with: pip install librosa"
         ) from exc
 
-    y, sr = librosa.load(str(wav_path), mono=True)
+    y, sr = librosa.load(str(wav_path), sr=22050, mono=True)
     tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
     bpm = float(np.atleast_1d(tempo)[0])
 
-    chroma = librosa.feature.chroma_cqt(y=y, sr=sr).mean(axis=1)
-    root_idx = int(np.argmax(chroma))
-    return round(bpm, 1), f"{NOTE_NAMES[root_idx]} major"
+    # Isolate harmonic content so drums/percussion do not skew key detection
+    y_harm = librosa.effects.harmonic(y)
+    chroma_mean = librosa.feature.chroma_cqt(y=y_harm, sr=sr).mean(axis=1)
+    return round(bpm, 1), estimate_key_from_chroma(chroma_mean)

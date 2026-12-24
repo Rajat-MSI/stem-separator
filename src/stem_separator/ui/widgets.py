@@ -23,6 +23,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -205,6 +206,11 @@ def make_ui_icon(kind: str, color_hex: str = "#e8ecf2", size: int = 18) -> QIcon
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(color_hex))
         p.drawRect(QRectF(s * 0.24, s * 0.24, s * 0.52, s * 0.52))
+    elif kind == "reset":
+        # Clean circular reset arrow
+        p.drawArc(QRectF(s * 0.18, s * 0.18, s * 0.64, s * 0.64), 40 * 16, 285 * 16)
+        p.drawLine(QPointF(s * 0.72, s * 0.22), QPointF(s * 0.80, s * 0.36))
+        p.drawLine(QPointF(s * 0.72, s * 0.22), QPointF(s * 0.56, s * 0.26))
 
     p.end()
     return QIcon(pixmap)
@@ -333,6 +339,65 @@ class _HoverColorButton(QPushButton):
             f"QPushButton {{ background-color: {bg}; color: {fg}; border: none; border-radius: 0px; "
             "padding: 0px; font-weight: 600; font-size: 11px; }"
         )
+
+
+class ChordCloudPanel(QFrame):
+    """Floating dark cloud panel displaying all chords in a 4-column grid with live highlight."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setStyleSheet(
+            "ChordCloudPanel { background-color: #14181e; border: 1px solid #262c36; }"
+        )
+        self._layout = QGridLayout(self)
+        self._layout.setContentsMargins(16, 14, 16, 14)
+        self._layout.setHorizontalSpacing(10)
+        self._layout.setVerticalSpacing(10)
+        self._chips: dict[str, QLabel] = {}
+        self._active_chord = ""
+
+    def set_chords(self, chords: list[str], active_chord: str = "") -> None:
+        while self._layout.count():
+            item = self._layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._chips.clear()
+
+        unique: list[str] = []
+        for ch in chords:
+            if ch not in unique:
+                unique.append(ch)
+
+        if not unique:
+            empty = QLabel("No chords detected yet.")
+            empty.setStyleSheet("color: #8c96a6; font-size: 13px; background: transparent;")
+            self._layout.addWidget(empty, 0, 0)
+            return
+
+        cols = 4
+        for idx, chord in enumerate(unique):
+            lbl = QLabel(chord)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setMinimumSize(72, 38)
+            self._chips[chord] = lbl
+            self._layout.addWidget(lbl, idx // cols, idx % cols)
+
+        self.set_active_chord(active_chord)
+
+    def set_active_chord(self, active_chord: str) -> None:
+        self._active_chord = active_chord
+        for chord, lbl in self._chips.items():
+            if chord == active_chord:
+                lbl.setStyleSheet(
+                    "background-color: #6c8cff; color: #0b0d12; font-weight: 700; "
+                    "font-size: 14px; padding: 8px 14px; border: none;"
+                )
+            else:
+                lbl.setStyleSheet(
+                    "background-color: #1b2029; color: #cbd5e1; font-weight: 500; "
+                    "font-size: 14px; padding: 8px 14px; border: none;"
+                )
 
 
 class ScatteredIconsBackground(QWidget):
