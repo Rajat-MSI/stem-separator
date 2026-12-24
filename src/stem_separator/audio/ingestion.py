@@ -198,7 +198,14 @@ def _decode_with_ffmpeg(
         "pcm_s24le",
         str(output_wav),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if proc.returncode != 0 or not output_wav.exists():
         stderr = (proc.stderr or "").strip()
         raise AudioDecodeError(f"FFmpeg failed to decode '{source_path.name}': {stderr}")

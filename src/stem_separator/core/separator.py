@@ -121,6 +121,8 @@ class StemSeparator:
 
         env = os.environ.copy()
         env.setdefault("TORCH_HOME", str(self.config.models_dir))
+        env.setdefault("HF_HUB_CACHE", r"D:\huggingface\hub\models")
+        env["PYTHONIOENCODING"] = "utf-8"
 
         cmd = build_demucs_command(input_path, target_root, preset, self.device)
         start = time.monotonic()
@@ -141,6 +143,8 @@ class StemSeparator:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
             )
         except FileNotFoundError as exc:
