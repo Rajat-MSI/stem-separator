@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stem-separator"
+version = "0.1.0"
+description = "Open-source, 100% offline AI stem separation and music practice desktop app."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.26",
+    "soundfile>=0.12",
+    "sounddevice>=0.4.6",
+    "PySide6>=6.6",
+]
+
+[project.optional-dependencies]
+ai = [
+    "torch>=2.1",
+    "torchaudio>=2.1",
+    "demucs>=4.0",
+]
+analysis = [
+    "librosa>=0.10",
+]
+dsp = [
+    "pyrubberband>=0.3",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+stem-separator = "stem_separator.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

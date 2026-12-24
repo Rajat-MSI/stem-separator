@@ -1,0 +1,17 @@
+# Core dependencies (Phase 1)
+numpy>=1.26
+soundfile>=0.12
+sounddevice>=0.4.6
+PySide6>=6.6
+
+# Optional AI / separation (Stage 2)
+# Install PyTorch with CUDA support separately if using an NVIDIA GPU:
+#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121
+# demucs>=4.0
+
+# Optional audio decoding fallback when system FFmpeg is absent
+# imageio-ffmpeg>=0.5
+
+# Optional music intelligence & DSP (Stage 6)
+# librosa>=0.10
+# pyrubberband>=0.3

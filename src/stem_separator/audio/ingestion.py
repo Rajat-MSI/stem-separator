@@ -1,0 +1,296 @@
+"""Local audio ingestion, validation, and normalization (SRS FR-1.1 to FR-1.4)."""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+
+from stem_separator.config import (
+    AppConfig,
+    SUPPORTED_EXTENSIONS,
+    SUPPORTED_VIDEO_EXTENSIONS,
+)
+
+
+class AudioIngestionError(Exception):
+    """Base error for audio import failures."""
+
+
+class UnsupportedFormatError(AudioIngestionError):
+    """Raised when the imported file extension is not supported."""
+
+
+class DurationLimitExceededError(AudioIngestionError):
+    """Raised when a track exceeds the configured maximum duration (8 minutes)."""
+
+    def __init__(self, duration_seconds: float, max_seconds: float) -> None:
+        self.duration_seconds = duration_seconds
+        self.max_seconds = max_seconds
+        mins = int(duration_seconds // 60)
+        secs = int(duration_seconds % 60)
+        max_mins = int(max_seconds // 60)
+        max_secs = int(max_seconds % 60)
+        super().__init__(
+            f"Track duration ({mins}:{secs:02d}) exceeds the {max_mins}:{max_secs:02d} limit."
+        )
+
+
+class FFmpegNotFoundError(AudioIngestionError):
+    """Raised when FFmpeg is required to decode a file but is not available."""
+
+
+class AudioDecodeError(AudioIngestionError):
+    """Raised when decoding or normalizing an audio/video file fails."""
+
+
+@dataclass(frozen=True)
+class IngestedTrack:
+    """Metadata for a validated and normalized local track."""
+
+    source_path: Path
+    cached_wav_path: Path
+    duration_seconds: float
+    sample_rate: int
+    channels: int
+    file_hash: str
+    was_video: bool
+
+
+def find_ffmpeg() -> Optional[str]:
+    """Return path to an FFmpeg executable (system PATH or imageio-ffmpeg)."""
+    ffmpeg_path = shutil.which("ffmpeg")
+    if ffmpeg_path:
+        return ffmpeg_path
+    try:
+        import imageio_ffmpeg  # type: ignore[import-untyped]
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def find_ffprobe() -> Optional[str]:
+    """Return path to ffprobe on PATH if available."""
+    return shutil.which("ffprobe")
+
+
+def validate_source_file(path: Path) -> Path:
+    """Validate that the source file exists and has a supported extension."""
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.exists() or not resolved.is_file():
+        raise AudioIngestionError(f"File not found: {resolved}")
+    ext = resolved.suffix.lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        supported = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+        raise UnsupportedFormatError(
+            f"Unsupported file format '{ext or '<none>'}'. Supported formats: {supported}"
+        )
+    return resolved
+
+
+def compute_file_hash(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Compute a short SHA-256 hash of a file for deterministic cache keys."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(chunk_size):
+            digest.update(chunk)
+    return digest.hexdigest()[:16]
+
+
+def probe_duration(path: Path) -> Optional[float]:
+    """Return duration in seconds using soundfile or ffprobe, or None if unavailable."""
+    # Fast path via soundfile (WAV, FLAC, OGG, AIFF, etc.)
+    try:
+        import soundfile as sf  # type: ignore[import-untyped]
+
+        info = sf.info(str(path))
+        if info.duration > 0:
+            return float(info.duration)
+    except Exception:
+        pass
+
+    # Fallback to ffprobe
+    ffprobe = find_ffprobe()
+    if ffprobe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return float(proc.stdout.strip())
+        except Exception:
+            pass
+
+    return None
+
+
+def _ensure_stereo_and_resample(
+    data: np.ndarray,
+    orig_sr: int,
+    target_sr: int,
+    target_channels: int = 2,
+) -> np.ndarray:
+    """Convert audio array (frames, channels) to target channels and sample rate."""
+    if data.ndim == 1:
+        data = data[:, np.newaxis]
+
+    # Channel normalization
+    if data.shape[1] == 1 and target_channels == 2:
+        data = np.repeat(data, 2, axis=1)
+    elif data.shape[1] > target_channels:
+        data = data[:, :target_channels]
+
+    # Sample-rate conversion (linear interpolation fallback when FFmpeg is absent)
+    if orig_sr != target_sr and len(data) > 1:
+        new_length = int(round(len(data) * (target_sr / orig_sr)))
+        orig_x = np.linspace(0.0, 1.0, len(data), endpoint=False)
+        target_x = np.linspace(0.0, 1.0, new_length, endpoint=False)
+        resampled = np.empty((new_length, data.shape[1]), dtype=np.float32)
+        for ch in range(data.shape[1]):
+            resampled[:, ch] = np.interp(target_x, orig_x, data[:, ch])
+        data = resampled
+
+    return data.astype(np.float32, copy=False)
+
+
+def _decode_with_ffmpeg(
+    source_path: Path,
+    output_wav: Path,
+    sample_rate: int,
+    channels: int,
+) -> None:
+    """Decode and normalize audio/video to stereo PCM WAV using FFmpeg."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise FFmpegNotFoundError(
+            "FFmpeg is required to decode this format. Install FFmpeg or `pip install imageio-ffmpeg`."
+        )
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-i",
+        str(source_path),
+        "-vn",
+        "-ac",
+        str(channels),
+        "-ar",
+        str(sample_rate),
+        "-c:a",
+        "pcm_s24le",
+        str(output_wav),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0 or not output_wav.exists():
+        stderr = (proc.stderr or "").strip()
+        raise AudioDecodeError(f"FFmpeg failed to decode '{source_path.name}': {stderr}")
+
+
+def _decode_with_soundfile(
+    source_path: Path,
+    output_wav: Path,
+    sample_rate: int,
+    channels: int,
+    subtype: str,
+) -> float:
+    """Decode audio via soundfile and normalize to target WAV format."""
+    import soundfile as sf  # type: ignore[import-untyped]
+
+    data, orig_sr = sf.read(str(source_path), dtype="float32", always_2d=True)
+    normalized = _ensure_stereo_and_resample(data, orig_sr, sample_rate, channels)
+    sf.write(str(output_wav), normalized, sample_rate, subtype=subtype)
+    return float(len(normalized) / sample_rate)
+
+
+def ingest_audio(source_path: str | Path, config: Optional[AppConfig] = None) -> IngestedTrack:
+    """Validate, enforce the 8-minute limit, and normalize a track into the local cache.
+
+    Args:
+        source_path: Path to an audio or supported video file.
+        config: Optional AppConfig overriding defaults (cache dir, limits, sample rate).
+
+    Returns:
+        IngestedTrack pointing to the cached normalized stereo WAV file.
+    """
+    cfg = config or AppConfig()
+    cfg.ensure_directories()
+
+    resolved = validate_source_file(Path(source_path))
+    was_video = resolved.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
+
+    # Check duration before expensive decoding when possible
+    probed = probe_duration(resolved)
+    if probed is not None and probed > cfg.max_duration_seconds:
+        raise DurationLimitExceededError(probed, cfg.max_duration_seconds)
+
+    file_hash = compute_file_hash(resolved)
+    cached_wav = cfg.cache_dir / f"{file_hash}_{cfg.sample_rate}_{cfg.channels}ch.wav"
+
+    if cached_wav.exists():
+        duration = probe_duration(cached_wav)
+        if duration is not None:
+            if duration > cfg.max_duration_seconds:
+                cached_wav.unlink(missing_ok=True)
+                raise DurationLimitExceededError(duration, cfg.max_duration_seconds)
+            return IngestedTrack(
+                source_path=resolved,
+                cached_wav_path=cached_wav,
+                duration_seconds=duration,
+                sample_rate=cfg.sample_rate,
+                channels=cfg.channels,
+                file_hash=file_hash,
+                was_video=was_video,
+            )
+
+    # Decode into a temporary file then move atomically
+    temp_wav = cached_wav.with_suffix(".tmp.wav")
+    try:
+        if was_video or resolved.suffix.lower() not in {".wav", ".flac", ".ogg", ".aiff", ".aif"}:
+            _decode_with_ffmpeg(resolved, temp_wav, cfg.sample_rate, cfg.channels)
+        else:
+            try:
+                _decode_with_soundfile(
+                    resolved, temp_wav, cfg.sample_rate, cfg.channels, cfg.subtype
+                )
+            except Exception:
+                _decode_with_ffmpeg(resolved, temp_wav, cfg.sample_rate, cfg.channels)
+
+        duration = probe_duration(temp_wav)
+        if duration is None:
+            raise AudioDecodeError(f"Could not determine duration of decoded file: {temp_wav}")
+
+        if duration > cfg.max_duration_seconds:
+            raise DurationLimitExceededError(duration, cfg.max_duration_seconds)
+
+        temp_wav.replace(cached_wav)
+    except Exception:
+        temp_wav.unlink(missing_ok=True)
+        raise
+
+    return IngestedTrack(
+        source_path=resolved,
+        cached_wav_path=cached_wav,
+        duration_seconds=duration,
+        sample_rate=cfg.sample_rate,
+        channels=cfg.channels,
+        file_hash=file_hash,
+        was_video=was_video,
+    )
