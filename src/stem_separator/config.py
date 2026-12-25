@@ -10,6 +10,7 @@ APP_VERSION = "0.1.0"
 
 # Audio ingestion constraints (SRS FR-1.2, FR-1.4)
 MAX_DURATION_SECONDS = 480.0  # 8 minutes strict ceiling
+MAX_INPUT_FILE_BYTES = 500 * 1024 * 1024  # 500 MiB safety cap
 INTERNAL_SAMPLE_RATE = 44100
 INTERNAL_CHANNELS = 2
 INTERNAL_SUBTYPE = "PCM_24"
@@ -32,6 +33,7 @@ class AppConfig:
 
     data_dir: Path = field(default_factory=default_data_dir)
     max_duration_seconds: float = MAX_DURATION_SECONDS
+    max_file_bytes: int = MAX_INPUT_FILE_BYTES
     sample_rate: int = INTERNAL_SAMPLE_RATE
     channels: int = INTERNAL_CHANNELS
     subtype: str = INTERNAL_SUBTYPE

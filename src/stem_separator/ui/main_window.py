@@ -25,10 +25,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from stem_separator.audio.ingestion import AudioIngestionError, ingest_audio
+from stem_separator.audio.exporter import (
+    ExportError,
+    export_all_stems,
+    export_audio_array,
+    resolve_safe_child_path,
+    sanitize_filename_component,
+)
+from stem_separator.audio.ingestion import (
+    AudioIngestionError,
+    FFPROBE_TIMEOUT_SECONDS,
+    ingest_audio,
+    validate_safe_media_path,
+)
 from stem_separator.audio.mixer import AudioPlayer, MultiTrackMixer
 from stem_separator.audio.practice import (
     analyze_bpm_and_key,
+    transpose_chord_label,
     transpose_key_label,
 )
 from stem_separator.config import APP_NAME, AppConfig
@@ -41,14 +54,18 @@ from stem_separator.core.separator import (
     StemSeparator,
 )
 from stem_separator.models.presets import DEFAULT_PRESET_KEY, PRESETS
+from stem_separator.storage.library import ProjectLibrary
 from stem_separator.ui.theme import DARK_QSS
 from stem_separator.ui.widgets import (
     ChordCloudPanel,
     DropZoneWidget,
+    ExportDialog,
     GlowArtWidget,
+    LibraryPanel,
     ProcessingWidget,
     ScatteredIconsBackground,
     StemStripWidget,
+    ToastNotification,
     compute_waveform_peaks,
     create_app_icon,
     make_ui_icon,
@@ -72,9 +89,23 @@ def _extract_album_art(media_path: Path, size: int = 36) -> QPixmap:
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
             tmp_path = Path(tmp.name)
         try:
+            safe_in = validate_safe_media_path(media_path)
+            safe_out = validate_safe_media_path(tmp_path)
             proc = subprocess.run(
-                [ffmpeg, "-y", "-i", str(media_path), "-an", "-vcodec", "copy", str(tmp_path)],
+                [
+                    ffmpeg,
+                    "-y",
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-i",
+                    safe_in,
+                    "-an",
+                    "-vcodec",
+                    "copy",
+                    safe_out,
+                ],
                 capture_output=True,
+                timeout=FFPROBE_TIMEOUT_SECONDS,
                 check=False,
             )
             if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
@@ -108,12 +139,14 @@ def _extract_track_metadata(media_path: Path) -> tuple[str, str]:
     ffmpeg = find_ffmpeg()
     if ffmpeg:
         try:
+            safe_in = validate_safe_media_path(media_path)
             proc = subprocess.run(
-                [ffmpeg, "-i", str(media_path)],
+                [ffmpeg, "-protocol_whitelist", "file,pipe", "-i", safe_in],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                timeout=FFPROBE_TIMEOUT_SECONDS,
                 check=False,
             )
             info = proc.stderr or ""
@@ -193,11 +226,18 @@ class MainWindow(QMainWindow):
     """Main desktop shell for the offline AI stem separation platform."""
 
     _analysis_ready = Signal(object, object, object)
+    _export_done = Signal(str)
+    _export_failed = Signal(str)
 
     def __init__(self, config: Optional[AppConfig] = None) -> None:
         super().__init__()
         self._analysis_ready.connect(self._on_analysis_ready)
+        self._export_done.connect(self._on_export_done)
+        self._export_failed.connect(self._on_export_failed)
+        self._current_stem_paths: dict[str, Path] = {}
         self.config = config or AppConfig()
+        self.config.ensure_directories()
+        self.library = ProjectLibrary(self.config.db_path)
         self.device = detect_compute_device()
         self.mixer = MultiTrackMixer(sample_rate=self.config.sample_rate)
         self.player = AudioPlayer(self.mixer)
@@ -215,13 +255,11 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(create_app_icon())
-        self.setWindowFlags(
-            Qt.WindowType.Window
-            | Qt.WindowType.WindowMinimizeButtonHint
-            | Qt.WindowType.WindowCloseButtonHint
-        )
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        self._drag_pos: Optional[object] = None
         self.resize(1240, 840)
         self.setMinimumSize(960, 680)
+        self.setAcceptDrops(True)
         self.setStyleSheet(DARK_QSS)
 
         self._build_ui()
@@ -234,18 +272,28 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         self.stack = QStackedWidget()
 
-        # --- Page 0: Minimal Landing / Drop Screen ---
+        # --- Page 0: Minimal Landing / Drop Screen (left) + Inline Library (right) ---
         landing_page = QWidget()
         self.landing_bg = ScatteredIconsBackground(seed=11, parent=landing_page)
-        landing_layout = QVBoxLayout(landing_page)
-        landing_layout.setContentsMargins(48, 48, 48, 48)
-        landing_layout.addStretch(1)
+        landing_layout = QHBoxLayout(landing_page)
+        landing_layout.setContentsMargins(36, 36, 36, 36)
+        landing_layout.setSpacing(28)
 
+        left_wrap = QVBoxLayout()
+        left_wrap.addStretch(1)
         self.drop_zone = DropZoneWidget()
         self.drop_zone.file_dropped.connect(self._on_file_selected)
         self.drop_zone.browse_clicked.connect(self._on_browse_clicked)
-        landing_layout.addWidget(self.drop_zone, alignment=Qt.AlignmentFlag.AlignCenter)
-        landing_layout.addStretch(1)
+        left_wrap.addWidget(self.drop_zone, alignment=Qt.AlignmentFlag.AlignCenter)
+        left_wrap.addStretch(1)
+
+        self.library_panel = LibraryPanel()
+        self.library_panel.project_opened.connect(self._open_library_project)
+        self.library_panel.project_deleted.connect(self._delete_library_project)
+        self._refresh_library_panel()
+
+        landing_layout.addLayout(left_wrap, stretch=1)
+        landing_layout.addWidget(self.library_panel, stretch=1)
 
         self.stack.addWidget(landing_page)
 
@@ -297,12 +345,17 @@ class MainWindow(QMainWindow):
         meta_col.addWidget(self.mixer_title_label)
         meta_col.addWidget(self.mixer_meta_label)
 
+        self.mixer_export_btn = QPushButton("Export")
+        self.mixer_export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mixer_export_btn.clicked.connect(self._on_export_clicked)
+
         self.mixer_new_track_btn = QPushButton("New Track")
         self.mixer_new_track_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.mixer_new_track_btn.clicked.connect(self._on_new_track)
 
         mh_layout.addWidget(self.mixer_art_label)
         mh_layout.addLayout(meta_col, stretch=1)
+        mh_layout.addWidget(self.mixer_export_btn)
         mh_layout.addWidget(self.mixer_new_track_btn)
         main_layout.addWidget(self.mixer_header)
 
@@ -378,11 +431,14 @@ class MainWindow(QMainWindow):
         self.status_label.setVisible(False)
         main_layout.addWidget(self.status_label)
 
-        # Animated processing card (shown while separating, hides raw logs)
+        # Animated processing card (shown while separating or exporting)
         self.processing_card = ProcessingWidget()
         self.processing_card.setVisible(False)
         self.processing_card.cancel_clicked.connect(self._on_cancel_clicked)
         main_layout.addWidget(self.processing_card, stretch=1)
+
+        # Floating bottom-right toast notification for export completion
+        self.toast = ToastNotification(self)
 
         # Transport bar (above stems, below New Track header)
         self.transport_bar = QFrame()
@@ -528,7 +584,68 @@ class MainWindow(QMainWindow):
 
         self.stack.addWidget(workspace)
         self.stack.setCurrentIndex(0)
-        self.setCentralWidget(self.stack)
+
+        # Custom frameless title bar (draggable, with Minimize and Close buttons)
+        shell = QWidget()
+        shell_layout = QVBoxLayout(shell)
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.setSpacing(0)
+
+        self.title_bar = QFrame()
+        self.title_bar.setFixedHeight(36)
+        self.title_bar.setStyleSheet("QFrame { background-color: #0d0f12; border: none; }")
+        tb_layout = QHBoxLayout(self.title_bar)
+        tb_layout.setContentsMargins(14, 0, 0, 0)
+        tb_layout.setSpacing(8)
+
+        tb_icon = QLabel()
+        tb_icon.setFixedSize(18, 18)
+        tb_icon.setPixmap(create_app_icon().pixmap(18, 18))
+        tb_title = QLabel(APP_NAME)
+        tb_title.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 500; background: transparent;")
+
+        self.min_btn = QPushButton("−")
+        self.min_btn.setFixedSize(44, 36)
+        self.min_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.min_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #cbd5e1; border: none; font-size: 15px; padding: 0px; } "
+            "QPushButton:hover { background-color: #1c212b; }"
+        )
+        self.min_btn.clicked.connect(self.showMinimized)
+
+        self.close_btn = QPushButton("×")
+        self.close_btn.setFixedSize(44, 36)
+        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #cbd5e1; border: none; font-size: 16px; padding: 0px; } "
+            "QPushButton:hover { background-color: #d9434e; color: #ffffff; }"
+        )
+        self.close_btn.clicked.connect(self.close)
+
+        tb_layout.addWidget(tb_icon)
+        tb_layout.addWidget(tb_title)
+        tb_layout.addStretch(1)
+        tb_layout.addWidget(self.min_btn)
+        tb_layout.addWidget(self.close_btn)
+
+        def _tb_press(ev: object) -> None:
+            if hasattr(ev, "button") and ev.button() == Qt.MouseButton.LeftButton:  # type: ignore[attr-defined]
+                self._drag_pos = ev.globalPosition().toPoint() - self.frameGeometry().topLeft()  # type: ignore[attr-defined]
+
+        def _tb_move(ev: object) -> None:
+            if self._drag_pos is not None and hasattr(ev, "buttons") and ev.buttons() & Qt.MouseButton.LeftButton:  # type: ignore[attr-defined]
+                self.move(ev.globalPosition().toPoint() - self._drag_pos)  # type: ignore[attr-defined]
+
+        def _tb_release(_ev: object) -> None:
+            self._drag_pos = None
+
+        self.title_bar.mousePressEvent = _tb_press  # type: ignore[method-assign]
+        self.title_bar.mouseMoveEvent = _tb_move  # type: ignore[method-assign]
+        self.title_bar.mouseReleaseEvent = _tb_release  # type: ignore[method-assign]
+
+        shell_layout.addWidget(self.title_bar)
+        shell_layout.addWidget(self.stack, stretch=1)
+        self.setCentralWidget(shell)
 
         # Ensure every button and dropdown uses a pointer cursor
         for widget in (*self.findChildren(QPushButton), *self.findChildren(QComboBox)):
@@ -545,23 +662,33 @@ class MainWindow(QMainWindow):
             self.workspace_bg.setGeometry(full_rect)
             self.workspace_bg.lower()
 
-    def _switch_to_page(self, index: int) -> None:
-        """Switch stacked pages with a smooth opacity fade-in animation."""
+    def _switch_to_page(self, index: int, delay_ms: int = 100) -> None:
+        """Switch stacked pages with a smooth opacity fade-in animation (default 0.1s delay)."""
         self.stack.setCurrentIndex(index)
         self._sync_background_geometry()
         page = self.stack.currentWidget()
         if page is None:
             return
         effect = QGraphicsOpacityEffect(page)
+        effect.setOpacity(0.0)
         page.setGraphicsEffect(effect)
-        anim = QPropertyAnimation(effect, b"opacity", self)
-        anim.setDuration(260)
-        anim.setStartValue(0.0)
-        anim.setEndValue(1.0)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        anim.finished.connect(lambda: page.setGraphicsEffect(None))
-        self._page_anim = anim
-        anim.start()
+
+        def _start() -> None:
+            if page.graphicsEffect() is not effect:
+                return
+            anim = QPropertyAnimation(effect, b"opacity", self)
+            anim.setDuration(260)
+            anim.setStartValue(0.0)
+            anim.setEndValue(1.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.finished.connect(lambda: page.setGraphicsEffect(None))
+            self._page_anim = anim
+            anim.start()
+
+        if delay_ms > 0:
+            QTimer.singleShot(delay_ms, _start)
+        else:
+            _start()
 
     def _on_new_track(self) -> None:
         if self._worker and self._worker.isRunning():
@@ -595,7 +722,8 @@ class MainWindow(QMainWindow):
         self.mixer_header.setVisible(False)
         self.practice_bar.setVisible(False)
         self.transport_bar.setVisible(False)
-        self._switch_to_page(0)
+        self._refresh_library_panel()
+        self._switch_to_page(0, delay_ms=100)
 
     def _on_browse_clicked(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
@@ -712,6 +840,31 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(100)
         self.status_label.setVisible(False)
         self._load_stems_into_mixer(result.stems)
+        # Auto-save separated track into local SQLite project library
+        if self._selected_file is not None:
+            try:
+                title, _ = _extract_track_metadata(self._selected_file)
+                self.library.save_project(
+                    title=title,
+                    source_path=self._selected_file,
+                    stem_dir=result.output_dir,
+                    preset_key=result.preset_key,
+                    duration_seconds=self.mixer.duration_seconds,
+                    bpm=bpm,
+                    musical_key=key,
+                    mixer_state={
+                        "chords": [
+                            {
+                                "start_seconds": float(c.start_seconds),
+                                "end_seconds": float(c.end_seconds),
+                                "chord": str(c.chord),
+                            }
+                            for c in chords
+                        ]
+                    },
+                )
+            except Exception:
+                pass
         if bpm is None and key is None and cached_wav_path is not None:
             self._start_analysis_background(Path(cached_wav_path))
 
@@ -828,13 +981,13 @@ class MainWindow(QMainWindow):
                 active = seg.chord
                 break
         if self._semitones != 0:
-            active = transpose_key_label(active, self._semitones)
+            active = transpose_chord_label(active, self._semitones)
 
         sig = (self._semitones, tuple(c.chord for c in self._chords))
         if sig != self._chord_cloud_signature:
             self._chord_cloud_signature = sig
             all_chords = [
-                transpose_key_label(c.chord, self._semitones) if self._semitones else c.chord
+                transpose_chord_label(c.chord, self._semitones) if self._semitones else c.chord
                 for c in self._chords
             ]
             self.chord_cloud.set_chords(all_chords, active)
@@ -920,9 +1073,229 @@ class MainWindow(QMainWindow):
         self.time_label.setText("01:12 / 04:18")
         self.stack.setCurrentIndex(1)
 
+    def _refresh_library_panel(self) -> None:
+        if hasattr(self, "library_panel"):
+            self.library_panel.set_projects(self.library.list_projects())
+
+    def _delete_library_project(self, project_id: int) -> None:
+        self.library.delete_project(project_id)
+        self._refresh_library_panel()
+
+    def _open_library_project(self, proj: object) -> None:
+        stem_dir = Path(str(getattr(proj, "stem_dir", ""))).expanduser().resolve()
+        if not stem_dir.exists() or not stem_dir.is_dir():
+            QMessageBox.warning(self, "Missing Files", f"Stem folder not found:\n{stem_dir}")
+            return
+
+        stems = {
+            p.stem: p.resolve()
+            for p in sorted(stem_dir.glob("*.wav"))
+            if p.is_file() and p.resolve().is_relative_to(stem_dir)
+        }
+        if not stems:
+            QMessageBox.warning(self, "No Stems", f"No WAV stems found in:\n{stem_dir}")
+            return
+
+        src = Path(str(getattr(proj, "source_path", "")))
+        self._selected_file = src if src.exists() else None
+        self.mixer_art_label.setPixmap(
+            _extract_album_art(src, size=68) if src.exists() else create_app_icon().pixmap(68, 68)
+        )
+        title = str(getattr(proj, "title", "Untitled"))
+        meta = ""
+        if src.exists():
+            _, meta = _extract_track_metadata(src)
+        self.mixer_title_label.setText(title)
+        self.mixer_meta_label.setText(meta or str(getattr(proj, "preset_key", "")))
+
+        self.ready_card.setVisible(False)
+        self.processing_card.stop()
+        self.processing_card.setVisible(False)
+        self.header.setVisible(False)
+        self.back_btn.setVisible(False)
+        self.mixer_header.setVisible(True)
+        self.stems_scroll.setVisible(True)
+        self.transport_bar.setVisible(True)
+        self.practice_bar.setVisible(True)
+        self._semitones = 0
+        self._tempo_rate = 1.0
+        self.player.pitch_semitones = 0
+        self.player.tempo_rate = 1.0
+        self.tempo_slider.blockSignals(True)
+        self.tempo_slider.setValue(100)
+        self.tempo_slider.blockSignals(False)
+        self._base_bpm = getattr(proj, "bpm", None)
+        self._base_key = getattr(proj, "musical_key", None)
+        saved_state = getattr(proj, "mixer_state", {}) or {}
+        saved_chords = saved_state.get("chords", []) if isinstance(saved_state, dict) else []
+        self._chords = [
+            ChordSegment(
+                float(c["start_seconds"]),
+                float(c["end_seconds"]),
+                str(c["chord"]),
+            )
+            for c in saved_chords
+            if isinstance(c, dict) and "chord" in c
+        ]
+        self._chord_cloud_signature = ()
+        self._last_active_chord = ""
+        self._refresh_practice_labels()
+        self._update_active_chord(0.0)
+        self._load_stems_into_mixer(stems)
+        if not self._chords and src.exists():
+            self._start_analysis_background(src)
+        self._switch_to_page(1)
+
+    def _on_export_clicked(self) -> None:
+        import threading
+
+        stem_names = self.mixer.stem_names
+        if not stem_names and not self._current_stem_paths:
+            QMessageBox.information(self, "Export", "Separate a track before exporting.")
+            return
+
+        music_root = Path.home() / "Music"
+        dlg = ExportDialog(
+            stem_names=stem_names or list(self._current_stem_paths.keys()),
+            default_dir=str(music_root),
+            parent=self,
+        )
+        if dlg.exec() != ExportDialog.DialogCode.Accepted:
+            return
+
+        mode, stem_name, fmt, out_dir_str = dlg.get_options()
+        base_root = Path(out_dir_str).expanduser().resolve() if out_dir_str else music_root.resolve()
+        raw_title = self.mixer_title_label.text().strip() or (
+            self._selected_file.stem if self._selected_file else "track"
+        )
+        safe_title = sanitize_filename_component(raw_title, fallback="track")
+        out_dir = resolve_safe_child_path(base_root, safe_title, fallback="track")
+        base_name = safe_title
+        rate = self._tempo_rate
+        semi = self._semitones
+        sr = self.mixer.sample_rate
+        stem_paths = dict(self._current_stem_paths)
+
+        mode_label = (
+            "All Stems"
+            if mode == "all"
+            else (f"Stem: {stem_name.title()}" if mode == "single" and stem_name else "Custom Mix")
+        )
+        choice_summary = f"{mode_label}  •  {fmt.upper()}"
+        if mode == "mix" and (semi != 0 or abs(rate - 1.0) > 1e-4):
+            choice_summary += f"  •  {semi:+d} st  •  {rate:.2f}×"
+
+        self.mixer_export_btn.setEnabled(False)
+        self.mixer_export_btn.setText("Exporting...")
+        # Show animated exporting screen with selected choices + creative messages
+        self.mixer_header.setVisible(False)
+        self.transport_bar.setVisible(False)
+        self.practice_bar.setVisible(False)
+        self.stems_scroll.setVisible(False)
+        self.processing_card.title_label.setText(f"Exporting: {choice_summary}")
+        self.processing_card.cancel_btn.setVisible(False)
+        self.processing_card.start()
+        self.processing_card.message_label.setText("Mixing down your studio master...")
+        self.processing_card.set_percent(35.0)
+        self.processing_card.setVisible(True)
+
+        export_messages = (
+            "Mixing down your studio master...",
+            "Preserving crisp transients and clarity...",
+            "Encoding high-fidelity audio...",
+            "Polishing final output levels...",
+            "Almost ready to save to disk...",
+        )
+        self._export_msg_idx = 0
+        self._export_pct = 35.0
+        self._export_anim_timer = QTimer(self)
+        self._export_anim_timer.setInterval(1200)
+
+        def _tick_export() -> None:
+            self._export_pct = min(92.0, self._export_pct + 11.0)
+            self.processing_card.set_percent(self._export_pct)
+            self._export_msg_idx = (self._export_msg_idx + 1) % len(export_messages)
+            self.processing_card.message_label.setText(export_messages[self._export_msg_idx])
+
+        self._export_anim_timer.timeout.connect(_tick_export)
+        self._export_anim_timer.start()
+
+        def _worker() -> None:
+            try:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                if mode == "all":
+                    if not stem_paths:
+                        raise ExportError("No separated stem files are available to export.")
+                    export_all_stems(stem_paths, out_dir, fmt=fmt)
+                    self._export_done.emit(f"Saved all stems to:\n{out_dir}")
+                elif mode == "single" and stem_name:
+                    import soundfile as sf  # type: ignore[import-untyped]
+
+                    if stem_name not in stem_paths:
+                        raise ExportError(f"Stem '{stem_name}' is not available.")
+                    data, file_sr = sf.read(str(stem_paths[stem_name]), dtype="float32", always_2d=True)
+                    safe_stem = sanitize_filename_component(stem_name, fallback="stem")
+                    dest = export_audio_array(
+                        data,
+                        resolve_safe_child_path(out_dir, f"{base_name}_{safe_stem}", fallback="stem"),
+                        sample_rate=file_sr,
+                        fmt=fmt,
+                    )
+                    self._export_done.emit(f"Exported stem to:\n{dest}")
+                else:
+                    import numpy as np
+
+                    mixed = self.mixer.mix_full(clip=True)
+                    if abs(rate - 1.0) > 1e-4 or semi != 0:
+                        from pedalboard import time_stretch  # type: ignore[import-untyped]
+
+                        stretched = time_stretch(
+                            np.ascontiguousarray(mixed.T, dtype=np.float32),
+                            sr,
+                            stretch_factor=float(rate),
+                            pitch_shift_in_semitones=float(semi),
+                            high_quality=True,
+                            preserve_formants=True,
+                        )
+                        mixed = np.ascontiguousarray(stretched.T, dtype=np.float32)
+                    dest = export_audio_array(
+                        mixed,
+                        resolve_safe_child_path(out_dir, f"{base_name}_mix", fallback="mix"),
+                        sample_rate=sr,
+                        fmt=fmt,
+                    )
+                    self._export_done.emit(f"Exported custom mix to:\n{dest}")
+            except Exception as exc:
+                self._export_failed.emit(str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _restore_mixer_after_export(self) -> None:
+        if hasattr(self, "_export_anim_timer"):
+            self._export_anim_timer.stop()
+        self.processing_card.stop()
+        self.processing_card.setVisible(False)
+        self.processing_card.title_label.setText("Separating your track")
+        self.processing_card.cancel_btn.setVisible(True)
+        self.mixer_header.setVisible(True)
+        self.transport_bar.setVisible(True)
+        self.practice_bar.setVisible(True)
+        self.stems_scroll.setVisible(True)
+        self.mixer_export_btn.setEnabled(True)
+        self.mixer_export_btn.setText("Export")
+
+    def _on_export_done(self, message: str) -> None:
+        self._restore_mixer_after_export()
+        self.toast.show_message("Fresh off the studio desk!", message, timeout_ms=7000)
+
+    def _on_export_failed(self, message: str) -> None:
+        self._restore_mixer_after_export()
+        QMessageBox.critical(self, "Export Failed", message)
+
     def _load_stems_into_mixer(self, stems: dict[str, Path]) -> None:
         import soundfile as sf  # type: ignore[import-untyped]
 
+        self._current_stem_paths = dict(stems)
         self.player.stop()
         self.mixer.clear()
         self._clear_stem_strips()
@@ -989,6 +1362,28 @@ class MainWindow(QMainWindow):
         if not self.player.is_playing:
             self.play_btn.setIcon(self._play_icon)
 
+    def dragEnterEvent(self, event: object) -> None:
+        if hasattr(event, "mimeData") and event.mimeData().hasUrls():  # type: ignore[attr-defined]
+            event.acceptProposedAction()  # type: ignore[attr-defined]
+            if hasattr(self, "drop_zone"):
+                self.drop_zone.icon_widget.set_glow(True)
+        else:
+            event.ignore()  # type: ignore[attr-defined]
+
+    def dragLeaveEvent(self, event: object) -> None:
+        if hasattr(self, "drop_zone"):
+            self.drop_zone.icon_widget.set_glow(False)
+
+    def dropEvent(self, event: object) -> None:
+        if hasattr(self, "drop_zone"):
+            self.drop_zone.icon_widget.set_glow(False)
+        urls = event.mimeData().urls() if hasattr(event, "mimeData") else []  # type: ignore[attr-defined]
+        if urls:
+            local_path = urls[0].toLocalFile()
+            if local_path:
+                self._on_file_selected(local_path)
+                event.acceptProposedAction()  # type: ignore[attr-defined]
+
     def showEvent(self, event: object) -> None:
         super().showEvent(event)  # type: ignore[arg-type]
         self._sync_background_geometry()
@@ -996,6 +1391,8 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event: object) -> None:
         super().resizeEvent(event)  # type: ignore[arg-type]
         self._sync_background_geometry()
+        if hasattr(self, "toast") and self.toast.isVisible():
+            self.toast.reposition()
 
     def closeEvent(self, event: object) -> None:
         self.player.stop()

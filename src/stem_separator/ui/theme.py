@@ -155,6 +155,15 @@ QComboBox {{
     color: #e8ecf2;
 }}
 
+QComboBox QAbstractItemView {{
+    background-color: #14181e;
+    border: 1px solid #262c36;
+    color: #e8ecf2;
+    selection-background-color: #232934;
+    selection-color: #ffffff;
+    outline: none;
+}}
+
 QProgressBar {{
     background-color: {PALETTE["bg_elevated"]};
     border: 1px solid {PALETTE["border"]};

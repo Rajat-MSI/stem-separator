@@ -121,7 +121,7 @@ class StemSeparator:
 
         env = os.environ.copy()
         env.setdefault("TORCH_HOME", str(self.config.models_dir))
-        env.setdefault("HF_HUB_CACHE", r"D:\huggingface\hub\models")
+        env.setdefault("HF_HUB_CACHE", str(self.config.models_dir))
         env["PYTHONIOENCODING"] = "utf-8"
 
         cmd = build_demucs_command(input_path, target_root, preset, self.device)
@@ -156,7 +156,11 @@ class StemSeparator:
             for raw_line in proc.stdout:
                 if self._cancel_event.is_set():
                     proc.terminate()
-                    proc.wait(timeout=5)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
                     raise SeparationCancelledError("Stem separation was cancelled.")
                 line = raw_line.strip()
                 if line:

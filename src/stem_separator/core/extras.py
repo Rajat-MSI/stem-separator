@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from stem_separator.audio.practice import NOTE_NAMES
+from stem_separator.audio.practice import NOTE_NAMES, estimate_key_from_chroma
 
 
 @dataclass(frozen=True)
@@ -73,8 +73,24 @@ def _build_triad_templates() -> tuple[list[str], np.ndarray]:
     return labels, np.stack(templates, axis=0)
 
 
+def _diatonic_chords_for_key(key_label: str) -> set[str]:
+    """Return the 6 primary major/minor diatonic triad labels for a detected key."""
+    parts = key_label.strip().split()
+    if len(parts) < 2 or parts[0] not in NOTE_NAMES:
+        return set()
+    root = NOTE_NAMES.index(parts[0])
+    mode = parts[1].lower()
+    if mode == "minor":
+        # i, III, iv, v, VI, VII
+        offsets = [(0, "m"), (3, ""), (5, "m"), (7, "m"), (8, ""), (10, "")]
+    else:
+        # I, ii, iii, IV, V, vi
+        offsets = [(0, ""), (2, "m"), (4, "m"), (5, ""), (7, ""), (9, "m")]
+    return {f"{NOTE_NAMES[(root + off) % 12]}{suf}" for off, suf in offsets}
+
+
 def detect_chords(wav_path: str | Path, hop_seconds: float = 1.0) -> list[ChordSegment]:
-    """Detect simple time-aligned major/minor chords locally using librosa (SRS FR-4.3)."""
+    """Detect time-aligned major/minor chords locally using harmonic beat-sync chroma (SRS FR-4.3)."""
     try:
         import librosa  # type: ignore[import-untyped]
     except ImportError as exc:
@@ -82,28 +98,63 @@ def detect_chords(wav_path: str | Path, hop_seconds: float = 1.0) -> list[ChordS
             "librosa is required for chord detection. Install with: pip install librosa"
         ) from exc
 
-    y, sr = librosa.load(str(wav_path), mono=True)
-    chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
-    frame_duration = librosa.frames_to_time(1, sr=sr)
-    group_size = max(1, int(round(hop_seconds / max(frame_duration, 1e-6))))
+    y, sr = librosa.load(str(wav_path), sr=22050, mono=True)
+    y_harm = librosa.effects.harmonic(y)
+    chroma = librosa.feature.chroma_cqt(y=y_harm, sr=sr)
+
+    # Temporal median smoothing to suppress vibrato and transient noise
+    try:
+        from scipy.ndimage import median_filter  # type: ignore[import-untyped]
+
+        chroma = median_filter(chroma, size=(1, 9))
+    except Exception:
+        pass
+
+    # Detect key for a gentle diatonic prior (breaks ties in favor of in-key chords)
+    key_label = estimate_key_from_chroma(chroma.mean(axis=1))
+    diatonic = _diatonic_chords_for_key(key_label)
+
+    # Beat-synchronous grouping (falls back to fixed hop_seconds if no beats found)
+    _, beat_frames = librosa.beat.beat_track(y=y_harm, sr=sr)
+    beat_frames = np.asarray(beat_frames, dtype=np.int64)
+    if beat_frames.size >= 2:
+        boundaries = [0, *beat_frames.tolist(), chroma.shape[1]]
+    else:
+        frame_dur = float(librosa.frames_to_time(1, sr=sr))
+        step = max(1, int(round(hop_seconds / max(frame_dur, 1e-6))))
+        boundaries = list(range(0, chroma.shape[1], step)) + [chroma.shape[1]]
 
     labels, templates = _build_triad_templates()
-    results: list[ChordSegment] = []
+    prior = np.array([1.08 if lbl in diatonic else 1.0 for lbl in labels], dtype=np.float32)
 
-    for start_f in range(0, chroma.shape[1], group_size):
-        end_f = min(chroma.shape[1], start_f + group_size)
+    results: list[ChordSegment] = []
+    for start_f, end_f in zip(boundaries[:-1], boundaries[1:]):
+        if end_f <= start_f:
+            continue
         vec = chroma[:, start_f:end_f].mean(axis=1)
         norm = float(np.linalg.norm(vec))
         if norm <= 1e-6:
             continue
-        scores = templates @ (vec / norm)
+        scores = (templates @ (vec / norm)) * prior
         chord_label = labels[int(np.argmax(scores))]
-        start_s = round(start_f * frame_duration, 2)
-        end_s = round(end_f * frame_duration, 2)
+        start_s = round(float(librosa.frames_to_time(start_f, sr=sr)), 2)
+        end_s = round(float(librosa.frames_to_time(end_f, sr=sr)), 2)
         if results and results[-1].chord == chord_label:
             prev = results[-1]
             results[-1] = ChordSegment(prev.start_seconds, end_s, chord_label)
         else:
             results.append(ChordSegment(start_s, end_s, chord_label))
 
-    return results
+    # Merge very short spurious blips (< 0.6s) into their predecessor
+    smoothed: list[ChordSegment] = []
+    for seg in results:
+        if smoothed and (seg.end_seconds - seg.start_seconds) < 0.6:
+            prev = smoothed[-1]
+            smoothed[-1] = ChordSegment(prev.start_seconds, seg.end_seconds, prev.chord)
+        elif smoothed and smoothed[-1].chord == seg.chord:
+            prev = smoothed[-1]
+            smoothed[-1] = ChordSegment(prev.start_seconds, seg.end_seconds, prev.chord)
+        else:
+            smoothed.append(seg)
+
+    return smoothed

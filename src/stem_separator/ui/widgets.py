@@ -7,7 +7,7 @@ from pathlib import Path
 import math
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -22,11 +22,19 @@ from PySide6.QtGui import (
     QRadialGradient,
 )
 from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QFileDialog,
     QFrame,
+    QGraphicsOpacityEffect,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
+    QRadioButton,
     QSlider,
     QVBoxLayout,
     QWidget,
@@ -211,6 +219,13 @@ def make_ui_icon(kind: str, color_hex: str = "#e8ecf2", size: int = 18) -> QIcon
         p.drawArc(QRectF(s * 0.18, s * 0.18, s * 0.64, s * 0.64), 40 * 16, 285 * 16)
         p.drawLine(QPointF(s * 0.72, s * 0.22), QPointF(s * 0.80, s * 0.36))
         p.drawLine(QPointF(s * 0.72, s * 0.22), QPointF(s * 0.56, s * 0.26))
+    elif kind == "trash":
+        # Minimal trash bin icon
+        p.drawLine(QPointF(s * 0.22, s * 0.28), QPointF(s * 0.78, s * 0.28))
+        p.drawLine(QPointF(s * 0.40, s * 0.18), QPointF(s * 0.60, s * 0.18))
+        p.drawRect(QRectF(s * 0.28, s * 0.28, s * 0.44, s * 0.54))
+        p.drawLine(QPointF(s * 0.42, s * 0.40), QPointF(s * 0.42, s * 0.70))
+        p.drawLine(QPointF(s * 0.58, s * 0.40), QPointF(s * 0.58, s * 0.70))
 
     p.end()
     return QIcon(pixmap)
@@ -341,6 +356,402 @@ class _HoverColorButton(QPushButton):
         )
 
 
+class LibraryPanel(QFrame):
+    """Inline 50-50 flat project library panel on the right of the landing screen."""
+
+    project_opened = Signal(object)
+    project_deleted = Signal(int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setStyleSheet(
+            "LibraryPanel { background-color: transparent; border: none; } "
+            "QLabel { background: transparent; color: #e8ecf2; } "
+            "QListWidget { background-color: transparent; border: none; color: #e8ecf2; padding: 0px; } "
+            "QListWidget::item { padding: 0px; margin-bottom: 6px; background: transparent; }"
+        )
+        self._trash_icon = make_ui_icon("trash", "#ef5350", 20)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(10)
+
+        self.empty_label = QLabel("No saved tracks yet.")
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setStyleSheet("color: #7e8899; font-size: 13px; background: transparent;")
+        layout.addWidget(self.empty_label, stretch=1)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setSpacing(4)
+        layout.addWidget(self.list_widget, stretch=1)
+
+    def set_projects(self, projects: list[object]) -> None:
+        self.list_widget.clear()
+        for proj in projects:
+            secs = max(0, int(getattr(proj, "duration_seconds", 0.0)))
+            dur = f"{secs // 60:02d}:{secs % 60:02d}"
+            meta_parts = [str(getattr(proj, "preset_key", ""))]
+            bpm = getattr(proj, "bpm", None)
+            key = getattr(proj, "musical_key", None)
+            if bpm:
+                meta_parts.append(f"{bpm} BPM")
+            if key:
+                meta_parts.append(str(key))
+            meta_parts.append(dur)
+
+            row_widget = QFrame()
+            row_widget.setStyleSheet("QFrame { background-color: #181c23; border: none; }")
+            row_widget.setCursor(Qt.CursorShape.PointingHandCursor)
+            row_layout = QHBoxLayout(row_widget)
+            row_layout.setContentsMargins(20, 16, 16, 16)
+            row_layout.setSpacing(14)
+
+            text_col = QVBoxLayout()
+            text_col.setContentsMargins(0, 0, 0, 0)
+            text_col.setSpacing(6)
+
+            title_lbl = QLabel(str(getattr(proj, "title", "Untitled")))
+            title_lbl.setStyleSheet("font-size: 17px; font-weight: 600; color: #e8ecf2; background: transparent;")
+            meta_lbl = QLabel("  •  ".join(p for p in meta_parts if p))
+            meta_lbl.setStyleSheet("font-size: 13px; color: #8c96a6; background: transparent;")
+            text_col.addWidget(title_lbl)
+            text_col.addWidget(meta_lbl)
+
+            open_btn = QPushButton()
+            open_btn.setFlat(True)
+            open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            open_btn.setStyleSheet("QPushButton { background: transparent; border: none; padding: 0px; }")
+            open_btn.clicked.connect(lambda _=False, p=proj: self.project_opened.emit(p))
+
+            # Direct click anywhere on row opens the track
+            row_widget.mousePressEvent = lambda ev, p=proj: (  # type: ignore[method-assign]
+                self.project_opened.emit(p) if ev.button() == Qt.MouseButton.LeftButton else None
+            )
+
+            proj_id = int(getattr(proj, "id", 0))
+            del_btn = QPushButton()
+            del_btn.setIcon(self._trash_icon)
+            del_btn.setIconSize(QSize(20, 20))
+            del_btn.setFixedSize(40, 40)
+            del_btn.setToolTip("Delete track")
+            del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            del_btn.setStyleSheet("QPushButton { background: transparent; border: none; padding: 0px; }")
+            del_btn.clicked.connect(lambda _=False, pid=proj_id: self.project_deleted.emit(pid))
+
+            row_layout.addLayout(text_col, stretch=1)
+            row_layout.addWidget(del_btn)
+
+            item = QListWidgetItem()
+            item.setSizeHint(QSize(0, 88))
+            self.list_widget.addItem(item)
+            self.list_widget.setItemWidget(item, row_widget)
+
+        has_items = bool(projects)
+        self.empty_label.setVisible(not has_items)
+        self.list_widget.setVisible(has_items)
+
+
+class LibraryDialog(QDialog):
+    """Dark flat dialog listing previously separated tracks saved in SQLite (SRS FR-5.2)."""
+
+    def __init__(self, projects: list[object], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Project Library")
+        self.setModal(True)
+        self.resize(560, 420)
+        self._projects = list(projects)
+        self.selected_project: Optional[object] = None
+        self.deleted_ids: list[int] = []
+        self.setStyleSheet(
+            "QDialog { background-color: #0d0f12; color: #e8ecf2; } "
+            "QLabel { background: transparent; color: #e8ecf2; } "
+            "QListWidget { background-color: #14181e; border: none; color: #e8ecf2; padding: 6px; } "
+            "QListWidget::item { padding: 10px 12px; } "
+            "QListWidget::item:selected { background-color: #232934; color: #ffffff; }"
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(12)
+
+        title = QLabel("Project Library")
+        title.setStyleSheet("font-size: 16px; font-weight: 600;")
+        layout.addWidget(title)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.list_widget.itemDoubleClicked.connect(lambda _: self._on_open())
+        layout.addWidget(self.list_widget, stretch=1)
+
+        self._populate()
+
+        btn_row = QHBoxLayout()
+        self.delete_btn = QPushButton("Delete")
+        self.delete_btn.setObjectName("DangerButton")
+        self.delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.delete_btn.clicked.connect(self._on_delete)
+
+        close_btn = QPushButton("Close")
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.clicked.connect(self.reject)
+
+        self.open_btn = QPushButton("Open")
+        self.open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_btn.clicked.connect(self._on_open)
+
+        btn_row.addWidget(self.delete_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(close_btn)
+        btn_row.addWidget(self.open_btn)
+        layout.addLayout(btn_row)
+
+        has_items = bool(self._projects)
+        self.open_btn.setEnabled(has_items)
+        self.delete_btn.setEnabled(has_items)
+
+    def _populate(self) -> None:
+        self.list_widget.clear()
+        for proj in self._projects:
+            secs = max(0, int(getattr(proj, "duration_seconds", 0.0)))
+            dur = f"{secs // 60:02d}:{secs % 60:02d}"
+            meta_parts = [str(getattr(proj, "preset_key", ""))]
+            bpm = getattr(proj, "bpm", None)
+            key = getattr(proj, "musical_key", None)
+            if bpm:
+                meta_parts.append(f"{bpm} BPM")
+            if key:
+                meta_parts.append(str(key))
+            meta_parts.append(dur)
+            text = f"{getattr(proj, 'title', 'Untitled')}\n{'  •  '.join(p for p in meta_parts if p)}"
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, proj)
+            self.list_widget.addItem(item)
+        if self._projects:
+            self.list_widget.setCurrentRow(0)
+
+    def _on_open(self) -> None:
+        item = self.list_widget.currentItem()
+        if item is None:
+            return
+        self.selected_project = item.data(Qt.ItemDataRole.UserRole)
+        self.accept()
+
+    def _on_delete(self) -> None:
+        item = self.list_widget.currentItem()
+        if item is None:
+            return
+        proj = item.data(Qt.ItemDataRole.UserRole)
+        proj_id = int(getattr(proj, "id", 0))
+        if proj_id > 0:
+            self.deleted_ids.append(proj_id)
+        row = self.list_widget.row(item)
+        self.list_widget.takeItem(row)
+        self._projects = [p for p in self._projects if int(getattr(p, "id", 0)) != proj_id]
+        has_items = bool(self._projects)
+        self.open_btn.setEnabled(has_items)
+        self.delete_btn.setEnabled(has_items)
+
+
+class ExportDialog(QDialog):
+    """Frameless dark studio dialog for exporting stems or the custom mix (SRS FR-5.3)."""
+
+    def __init__(
+        self,
+        stem_names: list[str],
+        default_dir: str,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setModal(True)
+        self.setFixedWidth(490)
+        self._mode = "all"
+        self.setStyleSheet(
+            "QDialog { background-color: #0f1217; color: #e8ecf2; border: 1px solid #262c36; } "
+            "QLabel { background: transparent; color: #e8ecf2; } "
+            "QLineEdit { background-color: #181c23; border: none; padding: 8px 12px; color: #e8ecf2; }"
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(14)
+
+        title = QLabel("Export Audio")
+        title.setStyleSheet("font-size: 18px; font-weight: 700; color: #eef1f6;")
+        layout.addWidget(title)
+        layout.addSpacing(2)
+
+        # 3 clickable mode cards with unmistakable active highlight
+        self._mode_cards: dict[str, tuple[QFrame, QLabel]] = {}
+        card_specs = (
+            ("all", "All Stems", "Separate audio file for each stem"),
+            ("mix", "Custom Mix", "Current mixer, key & tempo applied"),
+            ("single", "Single Stem", "Export just one isolated stem"),
+        )
+        for key, heading, desc in card_specs:
+            card = QFrame()
+            card.setObjectName("ModeCard")
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+            c_layout = QHBoxLayout(card)
+            c_layout.setContentsMargins(14, 11, 14, 11)
+            c_layout.setSpacing(12)
+
+            dot = QLabel()
+            dot.setFixedSize(12, 12)
+
+            text_col = QVBoxLayout()
+            text_col.setContentsMargins(0, 0, 0, 0)
+            text_col.setSpacing(2)
+            h_lbl = QLabel(heading)
+            h_lbl.setStyleSheet("font-size: 13px; font-weight: 600; color: #eef1f6;")
+            d_lbl = QLabel(desc)
+            d_lbl.setStyleSheet("font-size: 11px; color: #8c96a6;")
+            text_col.addWidget(h_lbl)
+            text_col.addWidget(d_lbl)
+
+            c_layout.addWidget(dot)
+            c_layout.addLayout(text_col, stretch=1)
+            card.mousePressEvent = lambda _ev, k=key: self._select_mode(k)  # type: ignore[method-assign]
+            self._mode_cards[key] = (card, dot)
+            layout.addWidget(card)
+
+        # Stem selector (visible only when Single Stem is active, space retained so panel never resizes)
+        self.stem_row_widget = QWidget()
+        sp = self.stem_row_widget.sizePolicy()
+        sp.setRetainSizeWhenHidden(True)
+        self.stem_row_widget.setSizePolicy(sp)
+        s_row = QHBoxLayout(self.stem_row_widget)
+        s_row.setContentsMargins(0, 0, 0, 0)
+        s_lbl = QLabel("Stem")
+        s_lbl.setFixedWidth(72)
+        s_lbl.setStyleSheet("color: #8c96a6;")
+        self.stem_combo = QComboBox()
+        self.stem_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+        for name in stem_names:
+            self.stem_combo.addItem(name.replace("_", " ").title(), userData=name)
+        s_row.addWidget(s_lbl)
+        s_row.addWidget(self.stem_combo, stretch=1)
+        layout.addWidget(self.stem_row_widget)
+
+        # Format selector
+        fmt_row = QHBoxLayout()
+        fmt_label = QLabel("Format")
+        fmt_label.setFixedWidth(72)
+        fmt_label.setStyleSheet("color: #8c96a6;")
+        self.format_combo = QComboBox()
+        self.format_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+        for key, label in (
+            ("mp3", "MP3 (320 kbps)"),
+            ("wav24", "WAV (24-bit)"),
+            ("wav16", "WAV (16-bit)"),
+            ("flac", "FLAC"),
+            ("ogg", "OGG Vorbis"),
+        ):
+            self.format_combo.addItem(label, userData=key)
+        fmt_row.addWidget(fmt_label)
+        fmt_row.addWidget(self.format_combo, stretch=1)
+        layout.addLayout(fmt_row)
+
+        # Output folder
+        dir_row = QHBoxLayout()
+        dir_label = QLabel("Folder")
+        dir_label.setFixedWidth(72)
+        dir_label.setStyleSheet("color: #8c96a6;")
+        self.dir_edit = QLineEdit(default_dir)
+        browse_btn = QPushButton("Browse")
+        browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        browse_btn.clicked.connect(self._browse_dir)
+        dir_row.addWidget(dir_label)
+        dir_row.addWidget(self.dir_edit, stretch=1)
+        dir_row.addWidget(browse_btn)
+        layout.addLayout(dir_row)
+
+        # Action buttons
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        cancel_btn = QPushButton("Cancel Export")
+        cancel_btn.setObjectName("DangerButton")
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.clicked.connect(self.reject)
+        export_btn = QPushButton("Export")
+        export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        export_btn.clicked.connect(self.accept)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(export_btn)
+        layout.addSpacing(6)
+        layout.addLayout(btn_row)
+
+        self._stem_opacity = QGraphicsOpacityEffect(self.stem_row_widget)
+        self._stem_opacity.setOpacity(0.0)
+        self.stem_row_widget.setGraphicsEffect(self._stem_opacity)
+        self._stem_fade_anim = QPropertyAnimation(self._stem_opacity, b"opacity", self)
+        self._stem_fade_anim.setDuration(180)
+        self._stem_fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._stem_delay_timer = QTimer(self)
+        self._stem_delay_timer.setSingleShot(True)
+        self._stem_delay_timer.setInterval(100)
+        self._stem_delay_timer.timeout.connect(self._run_stem_fade)
+        self._stem_target_opacity = 0.0
+
+        self.setWindowOpacity(0.0)
+        self._dialog_fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._dialog_fade_anim.setDuration(200)
+        self._dialog_fade_anim.setStartValue(0.0)
+        self._dialog_fade_anim.setEndValue(1.0)
+        self._dialog_fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        self._select_mode("all", immediate=True)
+
+    def showEvent(self, event: object) -> None:
+        super().showEvent(event)  # type: ignore[arg-type]
+        self.setWindowOpacity(0.0)
+        QTimer.singleShot(100, self._dialog_fade_anim.start)
+
+    def _run_stem_fade(self) -> None:
+        self._stem_fade_anim.stop()
+        self._stem_fade_anim.setStartValue(self._stem_opacity.opacity())
+        self._stem_fade_anim.setEndValue(self._stem_target_opacity)
+        self._stem_fade_anim.start()
+
+    def _select_mode(self, mode: str, immediate: bool = False) -> None:
+        self._mode = mode
+        for key, (card, dot) in self._mode_cards.items():
+            if key == mode:
+                card.setStyleSheet(
+                    "QFrame#ModeCard { background-color: #1c2233; border: 1px solid #6c8cff; }"
+                )
+                dot.setStyleSheet(
+                    "background-color: #6c8cff; border: none; border-radius: 6px;"
+                )
+            else:
+                card.setStyleSheet(
+                    "QFrame#ModeCard { background-color: #181c23; border: 1px solid transparent; }"
+                )
+                dot.setStyleSheet(
+                    "background-color: transparent; border: 2px solid #4b5563; border-radius: 6px;"
+                )
+
+        self._stem_delay_timer.stop()
+        self._stem_fade_anim.stop()
+        self._stem_target_opacity = 1.0 if mode == "single" else 0.0
+        self.stem_row_widget.setVisible(True)
+        self.stem_combo.setEnabled(mode == "single")
+        if immediate:
+            self._stem_opacity.setOpacity(self._stem_target_opacity)
+        else:
+            self._stem_delay_timer.start()
+
+    def _browse_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Select Export Folder", self.dir_edit.text())
+        if chosen:
+            self.dir_edit.setText(chosen)
+
+    def get_options(self) -> tuple[str, Optional[str], str, str]:
+        """Return (mode, stem_name_or_none, format_key, output_dir)."""
+        stem = self.stem_combo.currentData() if self._mode == "single" else None
+        return self._mode, stem, self.format_combo.currentData(), self.dir_edit.text().strip()
+
+
 class ChordCloudPanel(QFrame):
     """Floating dark cloud panel displaying all chords in a 4-column grid with live highlight."""
 
@@ -355,6 +766,16 @@ class ChordCloudPanel(QFrame):
         self._layout.setVerticalSpacing(10)
         self._chips: dict[str, QLabel] = {}
         self._active_chord = ""
+        self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade_anim.setDuration(180)
+        self._fade_anim.setStartValue(0.0)
+        self._fade_anim.setEndValue(1.0)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def showEvent(self, event: object) -> None:
+        super().showEvent(event)  # type: ignore[arg-type]
+        self.setWindowOpacity(0.0)
+        QTimer.singleShot(100, self._fade_anim.start)
 
     def set_chords(self, chords: list[str], active_chord: str = "") -> None:
         while self._layout.count():
@@ -570,6 +991,69 @@ class _WaveformFillProgressWidget(QWidget):
             painter.drawRoundedRect(rect, bar_w * 0.5, bar_w * 0.5)
 
         painter.end()
+
+
+class ToastNotification(QFrame):
+    """Floating bottom-right dark cloud toast notification with auto-dismiss."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setVisible(False)
+        self.setMinimumWidth(400)
+        self.setMaximumWidth(560)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(
+            "ToastNotification { background-color: #14181e; border: 1px solid #303846; } "
+            "QLabel { background: transparent; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(8)
+
+        self.title_label = QLabel("")
+        self.title_label.setStyleSheet("font-size: 16px; font-weight: 700; color: #3ddc97;")
+        self.body_label = QLabel("")
+        self.body_label.setWordWrap(True)
+        self.body_label.setStyleSheet("font-size: 13px; color: #e2e8f0;")
+
+        layout.addWidget(self.title_label)
+        layout.addWidget(self.body_label)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+        self._opacity = QGraphicsOpacityEffect(self)
+        self._opacity.setOpacity(0.0)
+        self.setGraphicsEffect(self._opacity)
+        self._fade_anim = QPropertyAnimation(self._opacity, b"opacity", self)
+        self._fade_anim.setDuration(220)
+        self._fade_anim.setStartValue(0.0)
+        self._fade_anim.setEndValue(1.0)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def show_message(self, title: str, body: str, timeout_ms: int = 6000) -> None:
+        self.title_label.setText(title)
+        self.body_label.setText(body)
+        self.adjustSize()
+        self.reposition()
+        self._opacity.setOpacity(0.0)
+        self.show()
+        self.raise_()
+        QTimer.singleShot(100, self._fade_anim.start)
+        self._hide_timer.start(timeout_ms)
+
+    def reposition(self) -> None:
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        margin = 20
+        x = max(margin, parent.width() - self.width() - margin)
+        y = max(margin, parent.height() - self.height() - margin)
+        self.move(x, y)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._hide_timer.stop()
+        self.hide()
 
 
 class ProcessingWidget(QFrame):
@@ -799,8 +1283,8 @@ class DropZoneWidget(QFrame):
 
         layout = QVBoxLayout(self)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.setContentsMargins(40, 48, 40, 48)
-        layout.setSpacing(12)
+        layout.setContentsMargins(20, 12, 20, 12)
+        layout.setSpacing(0)
 
         self.icon_widget = _UploadIconWidget()
         layout.addWidget(self.icon_widget, alignment=Qt.AlignmentFlag.AlignCenter)
@@ -808,11 +1292,10 @@ class DropZoneWidget(QFrame):
         self.title_label = QLabel("Drop your audio file")
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_label.setStyleSheet(
-            "font-size: 22px; font-weight: 600; color: #eef1f6; background: transparent;"
+            "font-size: 22px; font-weight: 600; color: #eef1f6; background: transparent; margin-top: -56px;"
         )
 
-        layout.addSpacing(4)
-        layout.addWidget(self.title_label)
+        layout.addWidget(self.title_label, alignment=Qt.AlignmentFlag.AlignCenter)
 
     def set_selected_file(self, path: Path) -> None:
         self.title_label.setText(path.name)

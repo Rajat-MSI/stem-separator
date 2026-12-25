@@ -53,7 +53,14 @@ PRESETS: dict[str, SeparationPreset] = {
 }
 
 DEFAULT_PRESET_KEY = "4-stem"
-WEIGHT_EXTENSIONS: frozenset[str] = frozenset({".th", ".pt", ".pth", ".onnx", ".ckpt", ".safetensors"})
+SAFE_WEIGHT_EXTENSIONS: frozenset[str] = frozenset({".onnx", ".safetensors"})
+PICKLE_WEIGHT_EXTENSIONS: frozenset[str] = frozenset({".th", ".pt", ".pth", ".ckpt"})
+WEIGHT_EXTENSIONS: frozenset[str] = SAFE_WEIGHT_EXTENSIONS | PICKLE_WEIGHT_EXTENSIONS
+
+
+def is_safe_weight_format(path: Path) -> bool:
+    """Return True if a weight file uses a non-pickle format (safetensors/onnx)."""
+    return Path(path).suffix.lower() in SAFE_WEIGHT_EXTENSIONS
 
 
 def get_preset(key: str) -> SeparationPreset:
@@ -64,10 +71,16 @@ def get_preset(key: str) -> SeparationPreset:
     return PRESETS[key]
 
 
-def list_local_weights(models_dir: Path) -> list[Path]:
-    """List pre-downloaded open-source model weight files in the local models directory."""
+def list_local_weights(models_dir: Path, safe_only: bool = False) -> list[Path]:
+    """List pre-downloaded open-source model weight files in the local models directory.
+
+    Args:
+        models_dir: Directory to scan recursively.
+        safe_only: When True, exclude pickle-based formats (.pt/.pth/.th/.ckpt).
+    """
     if not models_dir.exists():
         return []
+    allowed = SAFE_WEIGHT_EXTENSIONS if safe_only else WEIGHT_EXTENSIONS
     return sorted(
-        p for p in models_dir.rglob("*") if p.is_file() and p.suffix.lower() in WEIGHT_EXTENSIONS
+        p for p in models_dir.rglob("*") if p.is_file() and p.suffix.lower() in allowed
     )

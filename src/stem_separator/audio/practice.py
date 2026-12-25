@@ -49,6 +49,22 @@ def transpose_key_label(key_label: str, semitones: int) -> str:
     return f"{NOTE_NAMES[new_idx]}{suffix}"
 
 
+def transpose_chord_label(chord: str, semitones: int) -> str:
+    """Transpose a bare chord symbol (e.g. 'Am', 'F#m', 'Bb', 'C') by semitones."""
+    text = chord.strip()
+    if not text or int(semitones) == 0:
+        return text
+    if len(text) >= 2 and text[1] in ("#", "b"):
+        raw_root, suffix = text[:2], text[2:]
+    else:
+        raw_root, suffix = text[:1], text[1:]
+    root = _ENHARMONIC_TO_SHARP.get(raw_root, raw_root)
+    if root not in NOTE_NAMES:
+        return text
+    new_idx = (NOTE_NAMES.index(root) + int(semitones)) % 12
+    return f"{NOTE_NAMES[new_idx]}{suffix}"
+
+
 def generate_metronome_click(
     bpm: float,
     duration_seconds: float,
@@ -148,7 +164,11 @@ def transform_audio_ffmpeg(
 
     import soundfile as sf  # type: ignore[import-untyped]
 
-    from stem_separator.audio.ingestion import find_ffmpeg
+    from stem_separator.audio.ingestion import (
+        FFMPEG_TIMEOUT_SECONDS,
+        find_ffmpeg,
+        validate_safe_media_path,
+    )
 
     clamped_rate = max(0.5, min(2.0, float(rate)))
     clamped_semi = max(-12, min(12, int(semitones)))
@@ -171,18 +191,37 @@ def transform_audio_ffmpeg(
 
     try:
         sf.write(str(in_path), np.asarray(audio, dtype=np.float32), sample_rate, subtype="FLOAT")
+        safe_in = validate_safe_media_path(in_path)
+        safe_out = validate_safe_media_path(out_path)
         proc = subprocess.run(
-            [ffmpeg, "-y", "-i", str(in_path), "-af", filters, "-c:a", "pcm_f32le", str(out_path)],
+            [
+                ffmpeg,
+                "-y",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+                safe_in,
+                "-af",
+                filters,
+                "-c:a",
+                "pcm_f32le",
+                safe_out,
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=FFMPEG_TIMEOUT_SECONDS,
             check=False,
         )
         if proc.returncode != 0 or not out_path.exists():
             raise RuntimeError(f"FFmpeg DSP transform failed: {(proc.stderr or '').strip()}")
         out_data, _ = sf.read(str(out_path), dtype="float32", always_2d=True)
         return out_data
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"FFmpeg DSP transform timed out after {FFMPEG_TIMEOUT_SECONDS}s."
+        ) from exc
     finally:
         in_path.unlink(missing_ok=True)
         out_path.unlink(missing_ok=True)
