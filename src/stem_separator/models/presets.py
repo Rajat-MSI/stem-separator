@@ -71,6 +71,19 @@ def get_preset(key: str) -> SeparationPreset:
     return PRESETS[key]
 
 
+def find_onnx_model(model_name: str, models_dir: Path) -> Optional[tuple[Path, Path]]:
+    """Locate an exported `(model.onnx, model.json)` pair under `models_dir`, or return None."""
+    safe_name = Path(model_name).name
+    if not safe_name or safe_name != model_name:
+        return None
+    for base in (models_dir / "onnx", models_dir):
+        onnx_path = base / f"{safe_name}.onnx"
+        meta_path = base / f"{safe_name}.json"
+        if onnx_path.is_file() and meta_path.is_file():
+            return onnx_path.resolve(), meta_path.resolve()
+    return None
+
+
 def list_local_weights(models_dir: Path, safe_only: bool = False) -> list[Path]:
     """List pre-downloaded open-source model weight files in the local models directory.
 

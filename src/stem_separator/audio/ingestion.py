@@ -198,14 +198,32 @@ def _ensure_stereo_and_resample(
     elif data.shape[1] > target_channels:
         data = data[:, :target_channels]
 
-    # Sample-rate conversion (linear interpolation fallback when FFmpeg is absent)
+    # Sample-rate conversion (prefer soxr for speed & audio quality, fallback to np.interp)
     if orig_sr != target_sr and len(data) > 1:
         new_length = int(round(len(data) * (target_sr / orig_sr)))
-        orig_x = np.linspace(0.0, 1.0, len(data), endpoint=False)
-        target_x = np.linspace(0.0, 1.0, new_length, endpoint=False)
-        resampled = np.empty((new_length, data.shape[1]), dtype=np.float32)
-        for ch in range(data.shape[1]):
-            resampled[:, ch] = np.interp(target_x, orig_x, data[:, ch])
+        resampled: Optional[np.ndarray] = None
+        try:
+            import soxr  # type: ignore[import-untyped]
+
+            src_f32 = np.asarray(data, dtype=np.float32)
+            conv = np.asarray(soxr.resample(src_f32, orig_sr, target_sr, quality="HQ"), dtype=np.float32)
+            if conv.ndim == 1:
+                conv = conv[:, np.newaxis]
+            if conv.shape[0] > new_length:
+                conv = conv[:new_length]
+            elif conv.shape[0] < new_length:
+                pad = np.repeat(conv[-1:], new_length - conv.shape[0], axis=0)
+                conv = np.concatenate([conv, pad], axis=0)
+            resampled = conv
+        except Exception:
+            resampled = None
+
+        if resampled is None:
+            orig_x = np.linspace(0.0, 1.0, len(data), endpoint=False)
+            target_x = np.linspace(0.0, 1.0, new_length, endpoint=False)
+            resampled = np.empty((new_length, data.shape[1]), dtype=np.float32)
+            for ch in range(data.shape[1]):
+                resampled[:, ch] = np.interp(target_x, orig_x, data[:, ch])
         data = resampled
 
     return data.astype(np.float32, copy=False)

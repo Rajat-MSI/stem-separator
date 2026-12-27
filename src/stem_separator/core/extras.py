@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
@@ -89,19 +91,21 @@ def _diatonic_chords_for_key(key_label: str) -> set[str]:
     return {f"{NOTE_NAMES[(root + off) % 12]}{suf}" for off, suf in offsets}
 
 
-def detect_chords(wav_path: str | Path, hop_seconds: float = 1.0) -> list[ChordSegment]:
-    """Detect time-aligned major/minor chords locally using harmonic beat-sync chroma (SRS FR-4.3)."""
-    try:
-        import librosa  # type: ignore[import-untyped]
-    except ImportError as exc:
-        raise RuntimeError(
-            "librosa is required for chord detection. Install with: pip install librosa"
-        ) from exc
+@lru_cache(maxsize=1)
+def _cached_triad_templates() -> tuple[list[str], np.ndarray]:
+    """Return cached triad labels and normalized templates."""
+    return _build_triad_templates()
 
-    y, sr = librosa.load(str(wav_path), sr=22050, mono=True)
-    y_harm = librosa.effects.harmonic(y)
-    chroma = librosa.feature.chroma_cqt(y=y_harm, sr=sr)
 
+def _extract_chords_from_chroma(
+    chroma: np.ndarray,
+    sr: int,
+    key_label: str,
+    beat_frames: np.ndarray,
+    hop_seconds: float,
+    librosa_mod: object,
+) -> list[ChordSegment]:
+    """Extract smoothed ChordSegment list from precomputed harmonic chroma and beats."""
     # Temporal median smoothing to suppress vibrato and transient noise
     try:
         from scipy.ndimage import median_filter  # type: ignore[import-untyped]
@@ -110,25 +114,29 @@ def detect_chords(wav_path: str | Path, hop_seconds: float = 1.0) -> list[ChordS
     except Exception:
         pass
 
-    # Detect key for a gentle diatonic prior (breaks ties in favor of in-key chords)
-    key_label = estimate_key_from_chroma(chroma.mean(axis=1))
     diatonic = _diatonic_chords_for_key(key_label)
-
-    # Beat-synchronous grouping (falls back to fixed hop_seconds if no beats found)
-    _, beat_frames = librosa.beat.beat_track(y=y_harm, sr=sr)
-    beat_frames = np.asarray(beat_frames, dtype=np.int64)
-    if beat_frames.size >= 2:
-        boundaries = [0, *beat_frames.tolist(), chroma.shape[1]]
+    beat_arr = np.asarray(beat_frames, dtype=np.int64)
+    n_frames = chroma.shape[1]
+    if beat_arr.size >= 2:
+        valid_beats = beat_arr[(beat_arr > 0) & (beat_arr < n_frames)]
+        boundaries = np.concatenate(([0], valid_beats, [n_frames]))
     else:
-        frame_dur = float(librosa.frames_to_time(1, sr=sr))
+        frame_dur = float(librosa_mod.frames_to_time(1, sr=sr))  # type: ignore[attr-defined]
         step = max(1, int(round(hop_seconds / max(frame_dur, 1e-6))))
-        boundaries = list(range(0, chroma.shape[1], step)) + [chroma.shape[1]]
+        boundaries = np.append(np.arange(0, n_frames, step, dtype=np.int64), n_frames)
 
-    labels, templates = _build_triad_templates()
+    boundary_times = np.round(
+        np.asarray(librosa_mod.frames_to_time(boundaries, sr=sr), dtype=np.float64),  # type: ignore[attr-defined]
+        2,
+    )
+
+    labels, templates = _cached_triad_templates()
     prior = np.array([1.08 if lbl in diatonic else 1.0 for lbl in labels], dtype=np.float32)
 
     results: list[ChordSegment] = []
-    for start_f, end_f in zip(boundaries[:-1], boundaries[1:]):
+    for idx in range(len(boundaries) - 1):
+        start_f = int(boundaries[idx])
+        end_f = int(boundaries[idx + 1])
         if end_f <= start_f:
             continue
         vec = chroma[:, start_f:end_f].mean(axis=1)
@@ -137,8 +145,8 @@ def detect_chords(wav_path: str | Path, hop_seconds: float = 1.0) -> list[ChordS
             continue
         scores = (templates @ (vec / norm)) * prior
         chord_label = labels[int(np.argmax(scores))]
-        start_s = round(float(librosa.frames_to_time(start_f, sr=sr)), 2)
-        end_s = round(float(librosa.frames_to_time(end_f, sr=sr)), 2)
+        start_s = float(boundary_times[idx])
+        end_s = float(boundary_times[idx + 1])
         if results and results[-1].chord == chord_label:
             prev = results[-1]
             results[-1] = ChordSegment(prev.start_seconds, end_s, chord_label)
@@ -158,3 +166,33 @@ def detect_chords(wav_path: str | Path, hop_seconds: float = 1.0) -> list[ChordS
             smoothed.append(seg)
 
     return smoothed
+
+
+def analyze_track_features(
+    wav_path: str | Path,
+    hop_seconds: float = 1.0,
+) -> tuple[float, Optional[str], list[ChordSegment]]:
+    """Compute BPM, musical key, and time-aligned chords in a single librosa pass."""
+    try:
+        import librosa  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise RuntimeError(
+            "librosa is required for audio analysis. Install with: pip install librosa"
+        ) from exc
+
+    y, sr = librosa.load(str(wav_path), sr=22050, mono=True)
+    # Full-mix beat tracking preserves percussive groove accuracy for BPM & beat sync
+    tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
+    bpm = round(float(np.atleast_1d(tempo)[0]), 1)
+
+    y_harm = librosa.effects.harmonic(y)
+    chroma = librosa.feature.chroma_cqt(y=y_harm, sr=sr)
+    key_label = estimate_key_from_chroma(chroma.mean(axis=1))
+    chords = _extract_chords_from_chroma(chroma, sr, key_label, beat_frames, hop_seconds, librosa)
+    return bpm, key_label, chords
+
+
+def detect_chords(wav_path: str | Path, hop_seconds: float = 1.0) -> list[ChordSegment]:
+    """Detect time-aligned major/minor chords locally using harmonic beat-sync chroma (SRS FR-4.3)."""
+    _, _, chords = analyze_track_features(wav_path, hop_seconds=hop_seconds)
+    return chords

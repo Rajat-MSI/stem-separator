@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import math
+import random
+from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal
@@ -12,6 +12,7 @@ from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
     QDropEvent,
+    QFont,
     QIcon,
     QLinearGradient,
     QMouseEvent,
@@ -70,8 +71,14 @@ class WaveformWidget(QWidget):
         self._accent = QColor(accent_hex)
         self._dim = QColor(accent_hex)
         self._dim.setAlpha(75)
+        self._bg_color = QColor("#0e1116")
+        self._playhead_color = QColor("#e8ecf2")
         self._peaks = np.zeros(160, dtype=np.float32)
         self._progress = 0.0
+        self._last_playhead_px = -1
+        self._dim_pix: QPixmap | None = None
+        self._accent_pix: QPixmap | None = None
+        self._cache_key: tuple[int, int, float] = (0, 0, 0.0)
         self.setMinimumHeight(64)
         self.setMaximumHeight(88)
         self.setMinimumWidth(180)
@@ -79,48 +86,97 @@ class WaveformWidget(QWidget):
 
     def set_peaks(self, peaks: np.ndarray) -> None:
         self._peaks = peaks
+        self._dim_pix = None
+        self._accent_pix = None
         self.update()
 
     def set_progress(self, ratio: float) -> None:
-        self._progress = max(0.0, min(1.0, float(ratio)))
+        clamped = max(0.0, min(1.0, float(ratio)))
+        px = int(clamped * max(1, self.width()))
+        if px == self._last_playhead_px and abs(clamped - self._progress) < 1e-4:
+            return
+        self._progress = clamped
+        self._last_playhead_px = px
         self.update()
+
+    def _ensure_bar_cache(self) -> None:
+        w = self.width()
+        h = self.height()
+        if w <= 0 or h <= 0:
+            return
+        dpr = float(self.devicePixelRatioF())
+        key = (w, h, dpr)
+        if self._dim_pix is not None and self._accent_pix is not None and self._cache_key == key:
+            return
+
+        self._cache_key = key
+        pw = max(1, int(round(w * dpr)))
+        ph = max(1, int(round(h * dpr)))
+
+        def _render(color: QColor) -> QPixmap:
+            pix = QPixmap(pw, ph)
+            pix.setDevicePixelRatio(dpr)
+            pix.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pix)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(color)
+            n = len(self._peaks)
+            if n > 0:
+                wf = float(w)
+                hf = float(h)
+                mid_y = hf / 2.0
+                step = wf / n
+                bar_w = max(1.5, step * 0.62)
+                max_bar_h = hf * 0.80
+                for i, amp in enumerate(self._peaks):
+                    x = i * step + (step - bar_w) * 0.5
+                    bar_h = max(2.0, float(amp) * max_bar_h)
+                    p.drawRoundedRect(QRectF(x, mid_y - bar_h / 2.0, bar_w, bar_h), 1.0, 1.0)
+            p.end()
+            return pix
+
+        self._dim_pix = _render(self._dim)
+        self._accent_pix = _render(self._accent)
+
+    def resizeEvent(self, event: object) -> None:
+        super().resizeEvent(event)  # type: ignore[arg-type]
+        self._last_playhead_px = -1
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self.width() > 0:
             ratio = max(0.0, min(1.0, event.position().x() / self.width()))
             self._progress = ratio
+            self._last_playhead_px = int(ratio * self.width())
             self.seek_requested.emit(ratio)
             self.update()
 
     def paintEvent(self, event: object) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
         w = float(self.width())
         h = float(self.height())
-        mid_y = h / 2.0
+        if w <= 0 or h <= 0:
+            painter.end()
+            return
 
         # Subtle dark lane background
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#0e1116"))
+        painter.setBrush(self._bg_color)
         painter.drawRoundedRect(QRectF(0.0, 0.0, w, h), 6.0, 6.0)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
-        n = len(self._peaks)
-        if n > 0:
-            step = w / n
-            bar_w = max(1.5, step * 0.62)
+        self._ensure_bar_cache()
+        if self._dim_pix is not None and self._accent_pix is not None:
             playhead_x = self._progress * w
-            max_bar_h = h * 0.80
-
-            for i, amp in enumerate(self._peaks):
-                x = i * step + (step - bar_w) * 0.5
-                bar_h = max(2.0, float(amp) * max_bar_h)
-                rect = QRectF(x, mid_y - bar_h / 2.0, bar_w, bar_h)
-                painter.setBrush(self._accent if x <= playhead_x else self._dim)
-                painter.drawRoundedRect(rect, 1.0, 1.0)
-
+            painter.drawPixmap(0, 0, self._dim_pix)
+            if playhead_x > 0.0:
+                painter.save()
+                painter.setClipRect(QRectF(0.0, 0.0, playhead_x, h))
+                painter.drawPixmap(0, 0, self._accent_pix)
+                painter.restore()
             # Crisp playhead line
-            painter.setBrush(QColor("#e8ecf2"))
+            painter.setBrush(self._playhead_color)
             painter.drawRect(QRectF(max(0.0, playhead_x - 1.0), 2.0, 2.0, h - 4.0))
 
         painter.end()
@@ -292,6 +348,10 @@ class _HoverColorButton(QPushButton):
         self.setCheckable(True)
         self.setFixedSize(32, 28)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        font = QFont(self.font())
+        font.setPixelSize(11)
+        font.setWeight(QFont.Weight.DemiBold)
+        self.setFont(font)
         self._base_bg = QColor("#181c23")
         self._active_bg = QColor(hover_hex)
         self._base_fg = QColor("#e8ecf2")
@@ -304,7 +364,6 @@ class _HoverColorButton(QPushButton):
         self._timer.setInterval(16)
         self._timer.timeout.connect(self._step)
         self.toggled.connect(self._on_toggled)
-        self._apply_style()
 
     def _on_toggled(self, checked: bool) -> None:
         self._target = 1.0 if (checked or self._hovered) else 0.0
@@ -338,22 +397,24 @@ class _HoverColorButton(QPushButton):
             self._timer.stop()
         else:
             self._t += diff * 0.22
-        self._apply_style()
+        self.update()
 
     @staticmethod
-    def _lerp_color(a: QColor, b: QColor, t: float) -> str:
+    def _lerp_color(a: QColor, b: QColor, t: float) -> QColor:
         r = int(round(a.red() + (b.red() - a.red()) * t))
         g = int(round(a.green() + (b.green() - a.green()) * t))
         bl = int(round(a.blue() + (b.blue() - a.blue()) * t))
-        return f"rgb({r}, {g}, {bl})"
+        return QColor(r, g, bl)
 
-    def _apply_style(self) -> None:
+    def paintEvent(self, event: object) -> None:
+        painter = QPainter(self)
         bg = self._lerp_color(self._base_bg, self._active_bg, self._t)
         fg = self._lerp_color(self._base_fg, self._active_fg, self._t)
-        self.setStyleSheet(
-            f"QPushButton {{ background-color: {bg}; color: {fg}; border: none; border-radius: 0px; "
-            "padding: 0px; font-weight: 600; font-size: 11px; }"
-        )
+        painter.fillRect(self.rect(), bg)
+        painter.setPen(fg)
+        painter.setFont(self.font())
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
+        painter.end()
 
 
 class LibraryPanel(QFrame):
@@ -411,17 +472,13 @@ class LibraryPanel(QFrame):
             text_col.setSpacing(6)
 
             title_lbl = QLabel(str(getattr(proj, "title", "Untitled")))
+            title_lbl.setTextFormat(Qt.TextFormat.PlainText)
             title_lbl.setStyleSheet("font-size: 17px; font-weight: 600; color: #e8ecf2; background: transparent;")
             meta_lbl = QLabel("  •  ".join(p for p in meta_parts if p))
+            meta_lbl.setTextFormat(Qt.TextFormat.PlainText)
             meta_lbl.setStyleSheet("font-size: 13px; color: #8c96a6; background: transparent;")
             text_col.addWidget(title_lbl)
             text_col.addWidget(meta_lbl)
-
-            open_btn = QPushButton()
-            open_btn.setFlat(True)
-            open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            open_btn.setStyleSheet("QPushButton { background: transparent; border: none; padding: 0px; }")
-            open_btn.clicked.connect(lambda _=False, p=proj: self.project_opened.emit(p))
 
             # Direct click anywhere on row opens the track
             row_widget.mousePressEvent = lambda ev, p=proj: (  # type: ignore[method-assign]
@@ -752,8 +809,106 @@ class ExportDialog(QDialog):
         return self._mode, stem, self.format_combo.currentData(), self.dir_edit.text().strip()
 
 
+class ExportConflictDialog(QDialog):
+    """Frameless dark dialog asking whether to replace existing export file(s) or rename."""
+
+    def __init__(
+        self,
+        existing_names: list[str],
+        suggested_name: str,
+        is_multi: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setModal(True)
+        self.setFixedWidth(480)
+        self.action: str = "cancel"  # "replace" | "rename" | "cancel"
+        self.setStyleSheet(
+            "QDialog { background-color: #0f1217; color: #e8ecf2; border: 1px solid #262c36; } "
+            "QLabel { background: transparent; color: #e8ecf2; } "
+            "QLineEdit { background-color: #181c23; border: 1px solid #303846; padding: 8px 12px; color: #e8ecf2; }"
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(12)
+
+        title = QLabel("File already exists")
+        title.setStyleSheet("font-size: 17px; font-weight: 700; color: #eef1f6;")
+        layout.addWidget(title)
+
+        preview = ", ".join(existing_names[:4])
+        if len(existing_names) > 4:
+            preview += f" (+{len(existing_names) - 4} more)"
+        desc_text = (
+            f"Already found in this folder:\n{preview}\n\n"
+            + (
+                "Replace them or enter a new folder/name:"
+                if is_multi
+                else "Replace it or enter a different name:"
+            )
+        )
+        desc = QLabel(desc_text)
+        desc.setTextFormat(Qt.TextFormat.PlainText)
+        desc.setWordWrap(True)
+        desc.setStyleSheet("font-size: 13px; color: #94a3b8;")
+        layout.addWidget(desc)
+
+        self.name_edit = QLineEdit(suggested_name)
+        self.name_edit.selectAll()
+        layout.addWidget(self.name_edit)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.clicked.connect(self._on_cancel)
+
+        replace_btn = QPushButton("Replace")
+        replace_btn.setObjectName("DangerButton")
+        replace_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        replace_btn.clicked.connect(self._on_replace)
+
+        rename_btn = QPushButton("Save with New Name")
+        rename_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        rename_btn.clicked.connect(self._on_rename)
+
+        btn_row.addWidget(cancel_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(replace_btn)
+        btn_row.addWidget(rename_btn)
+        layout.addSpacing(4)
+        layout.addLayout(btn_row)
+
+    def _on_cancel(self) -> None:
+        self.action = "cancel"
+        self.reject()
+
+    def _on_replace(self) -> None:
+        self.action = "replace"
+        self.accept()
+
+    def _on_rename(self) -> None:
+        self.action = "rename"
+        self.accept()
+
+    def get_result(self) -> tuple[str, str]:
+        """Return `(action, entered_name)`."""
+        return self.action, self.name_edit.text().strip()
+
+
 class ChordCloudPanel(QFrame):
     """Floating dark cloud panel displaying all chords in a 4-column grid with live highlight."""
+
+    _ACTIVE_STYLE = (
+        "background-color: #6c8cff; color: #0b0d12; font-weight: 700; "
+        "font-size: 14px; padding: 8px 14px; border: none;"
+    )
+    _INACTIVE_STYLE = (
+        "background-color: #1b2029; color: #cbd5e1; font-weight: 500; "
+        "font-size: 14px; padding: 8px 14px; border: none;"
+    )
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
@@ -764,7 +919,12 @@ class ChordCloudPanel(QFrame):
         self._layout.setContentsMargins(16, 14, 16, 14)
         self._layout.setHorizontalSpacing(10)
         self._layout.setVerticalSpacing(10)
+        self._chip_pool: list[QLabel] = []
         self._chips: dict[str, QLabel] = {}
+        self._empty_label = QLabel("No chords detected yet.")
+        self._empty_label.setStyleSheet("color: #8c96a6; font-size: 13px; background: transparent;")
+        self._empty_label.setVisible(False)
+        self._layout.addWidget(self._empty_label, 0, 0)
         self._active_chord = ""
         self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade_anim.setDuration(180)
@@ -778,47 +938,55 @@ class ChordCloudPanel(QFrame):
         QTimer.singleShot(100, self._fade_anim.start)
 
     def set_chords(self, chords: list[str], active_chord: str = "") -> None:
-        while self._layout.count():
-            item = self._layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-        self._chips.clear()
-
         unique: list[str] = []
+        seen: set[str] = set()
         for ch in chords:
-            if ch not in unique:
+            if ch not in seen:
+                seen.add(ch)
                 unique.append(ch)
 
+        self._chips.clear()
         if not unique:
-            empty = QLabel("No chords detected yet.")
-            empty.setStyleSheet("color: #8c96a6; font-size: 13px; background: transparent;")
-            self._layout.addWidget(empty, 0, 0)
+            for lbl in self._chip_pool:
+                lbl.setVisible(False)
+            self._empty_label.setVisible(True)
+            self._active_chord = ""
             return
 
+        self._empty_label.setVisible(False)
         cols = 4
-        for idx, chord in enumerate(unique):
-            lbl = QLabel(chord)
+        while len(self._chip_pool) < len(unique):
+            lbl = QLabel()
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setMinimumSize(72, 38)
-            self._chips[chord] = lbl
-            self._layout.addWidget(lbl, idx // cols, idx % cols)
+            lbl.setStyleSheet(self._INACTIVE_STYLE)
+            self._chip_pool.append(lbl)
 
+        for idx, chord in enumerate(unique):
+            lbl = self._chip_pool[idx]
+            lbl.setText(chord)
+            self._layout.addWidget(lbl, idx // cols, idx % cols)
+            lbl.setVisible(True)
+            self._chips[chord] = lbl
+
+        for idx in range(len(unique), len(self._chip_pool)):
+            self._chip_pool[idx].setVisible(False)
+
+        self._active_chord = ""
         self.set_active_chord(active_chord)
 
     def set_active_chord(self, active_chord: str) -> None:
+        prev = self._active_chord
+        if prev == active_chord:
+            return
         self._active_chord = active_chord
-        for chord, lbl in self._chips.items():
-            if chord == active_chord:
-                lbl.setStyleSheet(
-                    "background-color: #6c8cff; color: #0b0d12; font-weight: 700; "
-                    "font-size: 14px; padding: 8px 14px; border: none;"
-                )
-            else:
-                lbl.setStyleSheet(
-                    "background-color: #1b2029; color: #cbd5e1; font-weight: 500; "
-                    "font-size: 14px; padding: 8px 14px; border: none;"
-                )
+        if prev in self._chips:
+            self._chips[prev].setStyleSheet(self._INACTIVE_STYLE)
+        if active_chord in self._chips:
+            self._chips[active_chord].setStyleSheet(self._ACTIVE_STYLE)
+        elif not prev:
+            for chord, lbl in self._chips.items():
+                lbl.setStyleSheet(self._ACTIVE_STYLE if chord == active_chord else self._INACTIVE_STYLE)
 
 
 class ScatteredIconsBackground(QWidget):
@@ -829,11 +997,11 @@ class ScatteredIconsBackground(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._seed = seed
         self._items = self._generate_items(seed)
+        self._cache: QPixmap | None = None
+        self._cache_key: tuple[int, int, float] = (0, 0, 0.0)
 
     @staticmethod
     def _generate_items(seed: int) -> list[tuple[str, str, float, float, int, float, float]]:
-        import random
-
         rng = random.Random(seed)
         stems = (
             ("vocals", "#f472b6"),
@@ -860,25 +1028,47 @@ class ScatteredIconsBackground(QWidget):
                 items.append((name, color, x_ratio, y_ratio, size, angle, opacity))
         return items
 
-    def paintEvent(self, event: object) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        w = float(self.width())
-        h = float(self.height())
+    def _ensure_cache(self) -> None:
+        w = self.width()
+        h = self.height()
         if w <= 0 or h <= 0:
-            painter.end()
+            return
+        dpr = float(self.devicePixelRatioF())
+        key = (w, h, dpr)
+        if self._cache is not None and self._cache_key == key:
             return
 
+        self._cache_key = key
+        pix = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        wf = float(w)
+        hf = float(h)
         for name, color, xr, yr, size, angle, opacity in self._items:
-            pix = make_stem_pixmap(name, color, size)
+            icon_pix = make_stem_pixmap(name, color, size)
             painter.save()
             painter.setOpacity(opacity)
-            painter.translate(xr * w, yr * h)
+            painter.translate(xr * wf, yr * hf)
             painter.rotate(angle)
-            painter.drawPixmap(-size // 2, -size // 2, pix)
+            painter.drawPixmap(-size // 2, -size // 2, icon_pix)
             painter.restore()
+        painter.end()
+        self._cache = pix
 
+    def resizeEvent(self, event: object) -> None:
+        super().resizeEvent(event)  # type: ignore[arg-type]
+
+    def paintEvent(self, event: object) -> None:
+        if self.width() <= 0 or self.height() <= 0:
+            return
+        self._ensure_cache()
+        if self._cache is None:
+            return
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._cache)
         painter.end()
 
 
@@ -942,6 +1132,9 @@ class _WaveformFillProgressWidget(QWidget):
             0.22 + 0.68 * abs(math.sin(i * 0.42 + 0.3)) * (0.65 + 0.35 * math.sin(i * 0.17))
             for i in range(self._num_bars)
         ]
+        self._inactive_color = QColor("#252b36")
+        self._gradient: QLinearGradient | None = None
+        self._gradient_width = -1.0
         self._timer = QTimer(self)
         self._timer.setInterval(33)
         self._timer.timeout.connect(self._tick)
@@ -972,12 +1165,16 @@ class _WaveformFillProgressWidget(QWidget):
         bar_w = max(2.5, step * 0.56)
         fill_x = (self._percent / 100.0) * w
 
-        gradient = QLinearGradient(0.0, 0.0, w, 0.0)
-        gradient.setColorAt(0.0, QColor("#6c8cff"))
-        gradient.setColorAt(0.55, QColor("#a78bfa"))
-        gradient.setColorAt(1.0, QColor("#f472b6"))
+        if self._gradient is None or abs(self._gradient_width - w) > 0.5:
+            self._gradient_width = w
+            grad = QLinearGradient(0.0, 0.0, w, 0.0)
+            grad.setColorAt(0.0, QColor("#6c8cff"))
+            grad.setColorAt(0.55, QColor("#a78bfa"))
+            grad.setColorAt(1.0, QColor("#f472b6"))
+            self._gradient = grad
 
-        inactive_color = QColor("#252b36")
+        gradient = self._gradient
+        inactive_color = self._inactive_color
 
         for i, amp in enumerate(self._bars):
             x = i * step + (step - bar_w) * 0.5
@@ -1013,6 +1210,7 @@ class ToastNotification(QFrame):
         self.title_label = QLabel("")
         self.title_label.setStyleSheet("font-size: 16px; font-weight: 700; color: #3ddc97;")
         self.body_label = QLabel("")
+        self.body_label.setTextFormat(Qt.TextFormat.PlainText)
         self.body_label.setWordWrap(True)
         self.body_label.setStyleSheet("font-size: 13px; color: #e2e8f0;")
 
@@ -1126,19 +1324,11 @@ class ProcessingWidget(QFrame):
         self.message_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.message_label.setStyleSheet("font-size: 13px; color: #8c96a6; background: transparent;")
 
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setObjectName("DangerButton")
-        self.cancel_btn.setFixedWidth(120)
-        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.cancel_btn.clicked.connect(self.cancel_clicked.emit)
-
         layout.addWidget(self.title_label)
         layout.addSpacing(6)
         layout.addWidget(self.waveform_progress)
         layout.addWidget(self.percent_label)
         layout.addWidget(self.message_label)
-        layout.addSpacing(12)
-        layout.addWidget(self.cancel_btn, alignment=Qt.AlignmentFlag.AlignCenter)
 
         self._msg_timer = QTimer(self)
         self._msg_timer.setInterval(3200)
@@ -1184,7 +1374,6 @@ class ProcessingWidget(QFrame):
     def start(self) -> None:
         self._stage = "prep"
         self._shown_messages.clear()
-        self.cancel_btn.setEnabled(True)
         self.set_percent(0.0)
         first = self._pick_unique_message("prep")
         if first:

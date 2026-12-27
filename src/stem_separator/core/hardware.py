@@ -11,15 +11,15 @@ from typing import Optional
 class ComputeDevice:
     """Detected compute device and recommended inference settings."""
 
-    device: str  # "cuda", "mps", or "cpu"
+    device: str  # "cuda", "mps", "directml", or "cpu"
     name: str
-    backend: str  # "CUDA", "MPS", or "CPU"
+    backend: str  # "CUDA", "MPS", "DirectML", or "CPU"
     vram_mb: Optional[int] = None
     recommended_segment: Optional[int] = None
 
     @property
     def is_gpu(self) -> bool:
-        return self.device in {"cuda", "mps"}
+        return self.device in {"cuda", "mps", "directml"}
 
     @property
     def badge_label(self) -> str:
@@ -27,6 +27,26 @@ class ComputeDevice:
         if self.is_gpu:
             return f"GPU: {self.name}"
         return f"CPU ({self.name})"
+
+
+def is_directml_available() -> bool:
+    """Return True if ONNX Runtime is installed with DirectML (DX12) GPU support."""
+    try:
+        import onnxruntime as ort  # type: ignore[import-untyped]
+
+        return "DmlExecutionProvider" in ort.get_available_providers()
+    except Exception:
+        return False
+
+
+def is_onnxruntime_available() -> bool:
+    """Return True if ONNX Runtime is importable."""
+    try:
+        import onnxruntime  # type: ignore[import-untyped]  # noqa: F401
+
+        return True
+    except Exception:
+        return False
 
 
 def recommend_segment_seconds(device: str, vram_mb: Optional[int]) -> Optional[int]:
@@ -37,15 +57,32 @@ def recommend_segment_seconds(device: str, vram_mb: Optional[int]) -> Optional[i
         if vram_mb <= 8500:
             return 7  # Safe for 6-8 GB GPUs
         return None  # Use model default
-    if device == "mps":
+    if device in {"mps", "directml"}:
         return 7
     # CPU fallback: moderate segment keeps RAM bounded
     return 7
 
 
-def detect_compute_device(prefer_gpu: bool = True) -> ComputeDevice:
-    """Detect the best available compute device (CUDA -> MPS -> CPU)."""
+def detect_compute_device(
+    prefer_gpu: bool = True,
+    prefer_directml: bool = False,
+) -> ComputeDevice:
+    """Detect the best available compute device (DirectML / CUDA -> MPS -> CPU).
+
+    When `prefer_directml=True` (universal ONNX path), DirectML is checked first
+    so NVIDIA, AMD, and Intel DX12 GPUs all run through one unified backend.
+    Otherwise, checks CUDA -> MPS -> DirectML -> CPU.
+    """
     if prefer_gpu:
+        if prefer_directml and is_directml_available():
+            return ComputeDevice(
+                device="directml",
+                name="DirectML (DX12)",
+                backend="DirectML",
+                vram_mb=None,
+                recommended_segment=recommend_segment_seconds("directml", None),
+            )
+
         try:
             import torch  # type: ignore[import-untyped]
 
@@ -71,6 +108,15 @@ def detect_compute_device(prefer_gpu: bool = True) -> ComputeDevice:
                 )
         except Exception:
             pass
+
+        if is_directml_available():
+            return ComputeDevice(
+                device="directml",
+                name="DirectML (DX12)",
+                backend="DirectML",
+                vram_mb=None,
+                recommended_segment=recommend_segment_seconds("directml", None),
+            )
 
     cpu_count = os.cpu_count() or 1
     return ComputeDevice(

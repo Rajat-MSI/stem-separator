@@ -169,7 +169,9 @@ def test_audio_player_live_tempo_and_pitch_streaming() -> None:
 
         # Seek mid-stream and confirm continuous audio resumes from target position
         player.seek(2.0)
-        time.sleep(0.35)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and player._queued_frames == 0:
+            time.sleep(0.02)
         player._callback(out, 2048, None, None)
         assert float(np.max(np.abs(out))) > 0.05
         assert 1.9 <= player.position_seconds <= 2.4

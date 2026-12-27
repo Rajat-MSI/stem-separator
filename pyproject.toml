@@ -28,6 +28,13 @@ analysis = [
 dsp = [
     "pyrubberband>=0.3",
 ]
+onnx = [
+    "onnxruntime-directml>=1.19",
+]
+onnx-export = [
+    "onnx>=1.16",
+    "onnxruntime-directml>=1.19",
+]
 dev = [
     "pytest>=8.0",
 ]

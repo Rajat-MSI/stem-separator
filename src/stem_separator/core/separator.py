@@ -3,17 +3,32 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+_TQDM_PCT_RE = re.compile(r"(\d{1,3})%\|")
+
 from stem_separator.config import AppConfig
-from stem_separator.core.hardware import ComputeDevice, clear_device_cache, detect_compute_device
-from stem_separator.models.presets import DEFAULT_PRESET_KEY, SeparationPreset, get_preset
+from stem_separator.core.hardware import (
+    ComputeDevice,
+    clear_device_cache,
+    detect_compute_device,
+    is_directml_available,
+    is_onnxruntime_available,
+)
+from stem_separator.models.presets import (
+    DEFAULT_PRESET_KEY,
+    SeparationPreset,
+    find_onnx_model,
+    get_preset,
+)
 
 
 class SeparationError(Exception):
@@ -96,17 +111,112 @@ class StemSeparator:
         """Clear cancellation state before starting a new job."""
         self._cancel_event.clear()
 
+    def _separate_onnx(
+        self,
+        input_path: Path,
+        target_root: Path,
+        preset: SeparationPreset,
+        onnx_path: Path,
+        meta_path: Path,
+        on_progress: Optional[ProgressCallback] = None,
+    ) -> SeparationResult:
+        """Run universal ONNX Runtime (DirectML GPU -> CPU fallback) separation."""
+        from stem_separator.core.onnx_engine import separate_audio_onnx
+
+        stem_dir = target_root / preset.model_name / input_path.stem
+        start = time.monotonic()
+        prefer_dml = self.device.device != "cpu" and is_directml_available()
+
+        def _emit(pct: float, elapsed: float, msg: str) -> None:
+            if on_progress:
+                on_progress(SeparationProgress(pct, elapsed, None, msg))
+
+        try:
+            stems, active_provider = separate_audio_onnx(
+                input_wav=input_path,
+                output_dir=stem_dir,
+                onnx_path=onnx_path,
+                meta_path=meta_path,
+                two_stems=preset.two_stems,
+                prefer_dml=prefer_dml,
+                cancel_event=self._cancel_event,
+                on_progress=_emit,
+            )
+        except InterruptedError as exc:
+            raise SeparationCancelledError(str(exc)) from exc
+        except Exception:
+            if not prefer_dml:
+                raise
+            if on_progress:
+                on_progress(
+                    SeparationProgress(
+                        5.0,
+                        time.monotonic() - start,
+                        None,
+                        "DirectML GPU unavailable for this model; retrying on CPU...",
+                    )
+                )
+            try:
+                stems, active_provider = separate_audio_onnx(
+                    input_wav=input_path,
+                    output_dir=stem_dir,
+                    onnx_path=onnx_path,
+                    meta_path=meta_path,
+                    two_stems=preset.two_stems,
+                    prefer_dml=False,
+                    cancel_event=self._cancel_event,
+                    on_progress=_emit,
+                )
+            except InterruptedError as exc:
+                raise SeparationCancelledError(str(exc)) from exc
+
+        used_device = (
+            ComputeDevice(
+                device="directml",
+                name="DirectML (DX12)",
+                backend="DirectML",
+                recommended_segment=self.device.recommended_segment,
+            )
+            if active_provider == "DmlExecutionProvider"
+            else ComputeDevice(
+                device="cpu",
+                name=f"{os.cpu_count() or 1} threads",
+                backend="CPU",
+                recommended_segment=7,
+            )
+        )
+        elapsed = time.monotonic() - start
+        if on_progress:
+            on_progress(
+                SeparationProgress(
+                    percent=100.0,
+                    elapsed_seconds=elapsed,
+                    eta_seconds=0.0,
+                    message="Separation complete.",
+                )
+            )
+        return SeparationResult(
+            preset_key=preset.key,
+            model_name=preset.model_name,
+            device=used_device,
+            output_dir=stem_dir,
+            stems=stems,
+            elapsed_seconds=elapsed,
+        )
+
     def separate(
         self,
         input_wav: Path,
         output_dir: Optional[Path] = None,
         preset_key: str = DEFAULT_PRESET_KEY,
         on_progress: Optional[ProgressCallback] = None,
+        use_onnx: Optional[bool] = None,
     ) -> SeparationResult:
         """Separate an already-ingested WAV file into stems.
 
-        Uses a subprocess running `python -m demucs.separate` so cancellation
-        immediately terminates inference and keeps the UI responsive.
+        Prefers the universal ONNX Runtime (DirectML GPU -> CPU) backend when an
+        exported `.onnx` model is present (unless `use_onnx=False`), falling back
+        seamlessly to the PyTorch Demucs subprocess.
         """
         self.reset_cancel()
         self.config.ensure_directories()
@@ -119,12 +229,39 @@ class StemSeparator:
         target_root = (output_dir or (self.config.library_dir / input_path.stem)).resolve()
         target_root.mkdir(parents=True, exist_ok=True)
 
+        # Universal ONNX + DirectML path (works on NVIDIA, AMD, Intel GPUs + CPU)
+        if use_onnx is not False and is_onnxruntime_available():
+            onnx_pair = find_onnx_model(preset.model_name, self.config.models_dir)
+            if onnx_pair is not None:
+                return self._separate_onnx(
+                    input_path=input_path,
+                    target_root=target_root,
+                    preset=preset,
+                    onnx_path=onnx_pair[0],
+                    meta_path=onnx_pair[1],
+                    on_progress=on_progress,
+                )
+            if use_onnx is True:
+                raise SeparationError(
+                    f"ONNX model '{preset.model_name}.onnx' not found in {self.config.models_dir / 'onnx'}."
+                )
+
         env = os.environ.copy()
         env.setdefault("TORCH_HOME", str(self.config.models_dir))
         env.setdefault("HF_HUB_CACHE", str(self.config.models_dir))
         env["PYTHONIOENCODING"] = "utf-8"
 
-        cmd = build_demucs_command(input_path, target_root, preset, self.device)
+        # Demucs CLI only supports cuda/mps/cpu (DirectML is handled by ONNX above)
+        demucs_device = self.device
+        if demucs_device.device == "directml":
+            demucs_device = ComputeDevice(
+                device="cpu",
+                name=f"{os.cpu_count() or 1} threads",
+                backend="CPU",
+                recommended_segment=7,
+            )
+
+        cmd = build_demucs_command(input_path, target_root, preset, demucs_device)
         start = time.monotonic()
 
         if on_progress:
@@ -150,7 +287,10 @@ class StemSeparator:
         except FileNotFoundError as exc:
             raise SeparationError("Failed to launch Python for Demucs separation.") from exc
 
-        output_lines: list[str] = []
+        output_lines: deque[str] = deque(maxlen=200)
+        line_count = 0
+        last_emit_time = 0.0
+        last_emit_pct = -1
         try:
             assert proc.stdout is not None
             for raw_line in proc.stdout:
@@ -165,22 +305,32 @@ class StemSeparator:
                 line = raw_line.strip()
                 if line:
                     output_lines.append(line)
+                    line_count += 1
                     if on_progress:
-                        elapsed = time.monotonic() - start
-                        on_progress(
-                            SeparationProgress(
-                                percent=min(95.0, max(5.0, len(output_lines) * 2.0)),
-                                elapsed_seconds=elapsed,
-                                eta_seconds=None,
-                                message=line,
+                        match = _TQDM_PCT_RE.search(line)
+                        if match:
+                            pct = min(95.0, max(5.0, float(int(match.group(1))) * 0.95))
+                        else:
+                            pct = min(95.0, max(5.0, line_count * 2.0))
+                        now = time.monotonic()
+                        int_pct = int(pct)
+                        if (now - last_emit_time) >= 0.15 or int_pct > last_emit_pct:
+                            last_emit_time = now
+                            last_emit_pct = int_pct
+                            on_progress(
+                                SeparationProgress(
+                                    percent=pct,
+                                    elapsed_seconds=now - start,
+                                    eta_seconds=None,
+                                    message=line,
+                                )
                             )
-                        )
 
             return_code = proc.wait()
             if self._cancel_event.is_set():
                 raise SeparationCancelledError("Stem separation was cancelled.")
             if return_code != 0:
-                tail = "\n".join(output_lines[-10:])
+                tail = "\n".join(list(output_lines)[-10:])
                 if "No module named demucs" in tail:
                     raise SeparationError(
                         "Demucs is not installed. Install AI dependencies with: "
@@ -214,7 +364,7 @@ class StemSeparator:
         return SeparationResult(
             preset_key=preset.key,
             model_name=preset.model_name,
-            device=self.device,
+            device=demucs_device,
             output_dir=stem_dir,
             stems=stems,
             elapsed_seconds=elapsed,
