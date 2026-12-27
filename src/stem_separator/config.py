@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 APP_NAME = "Stem Separator"
 APP_VERSION = "0.1.0"
@@ -37,6 +38,7 @@ class AppConfig:
     sample_rate: int = INTERNAL_SAMPLE_RATE
     channels: int = INTERNAL_CHANNELS
     subtype: str = INTERNAL_SUBTYPE
+    bundled_models_dir: Optional[Path] = None
 
     @property
     def cache_dir(self) -> Path:

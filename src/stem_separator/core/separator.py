@@ -231,7 +231,11 @@ class StemSeparator:
 
         # Universal ONNX + DirectML path (works on NVIDIA, AMD, Intel GPUs + CPU)
         if use_onnx is not False and is_onnxruntime_available():
-            onnx_pair = find_onnx_model(preset.model_name, self.config.models_dir)
+            onnx_pair = find_onnx_model(
+                preset.model_name,
+                self.config.models_dir,
+                bundled_models_dir=self.config.bundled_models_dir,
+            )
             if onnx_pair is not None:
                 return self._separate_onnx(
                     input_path=input_path,

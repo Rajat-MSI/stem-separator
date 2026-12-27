@@ -71,12 +71,19 @@ def get_preset(key: str) -> SeparationPreset:
     return PRESETS[key]
 
 
-def find_onnx_model(model_name: str, models_dir: Path) -> Optional[tuple[Path, Path]]:
-    """Locate an exported `(model.onnx, model.json)` pair under `models_dir`, or return None."""
+def find_onnx_model(
+    model_name: str,
+    models_dir: Path,
+    bundled_models_dir: Optional[Path] = None,
+) -> Optional[tuple[Path, Path]]:
+    """Locate an exported `(model.onnx, model.json)` pair, checking user dir then bundled dir."""
     safe_name = Path(model_name).name
     if not safe_name or safe_name != model_name:
         return None
-    for base in (models_dir / "onnx", models_dir):
+    roots: list[Path] = [models_dir / "onnx", models_dir]
+    if bundled_models_dir is not None:
+        roots.extend([bundled_models_dir / "onnx", bundled_models_dir])
+    for base in roots:
         onnx_path = base / f"{safe_name}.onnx"
         meta_path = base / f"{safe_name}.json"
         if onnx_path.is_file() and meta_path.is_file():

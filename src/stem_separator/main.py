@@ -2,13 +2,28 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import sys
 
 from stem_separator.config import APP_NAME, APP_VERSION, AppConfig
 
 
+def _detect_bundled_models_dir() -> Path | None:
+    """Locate ONNX models shipped alongside a frozen executable bundle."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "models_onnx")
+        candidates.append(Path(sys.executable).resolve().parent / "models_onnx")
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return None
+
+
 def main() -> int:
-    config = AppConfig()
+    config = AppConfig(bundled_models_dir=_detect_bundled_models_dir())
     config.ensure_directories()
 
     try:

@@ -233,7 +233,14 @@ class SeparationWorker(QThread):
                 from stem_separator.models.presets import find_onnx_model, get_preset
 
                 preset = get_preset(self.preset_key)
-                has_onnx = find_onnx_model(preset.model_name, self.config.models_dir) is not None
+                has_onnx = (
+                    find_onnx_model(
+                        preset.model_name,
+                        self.config.models_dir,
+                        bundled_models_dir=self.config.bundled_models_dir,
+                    )
+                    is not None
+                )
                 self.device = detect_compute_device(prefer_directml=has_onnx)
                 self.device_detected.emit(self.device)
             self.separator = StemSeparator(config=self.config, device=self.device)
