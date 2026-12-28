@@ -47,6 +47,7 @@ from stem_separator.audio.ingestion import (
     _ensure_stereo_and_resample,
     find_ffmpeg,
     ingest_audio,
+    subprocess_no_window_kwargs,
     validate_safe_media_path,
 )
 from stem_separator.audio.mixer import AudioPlayer, MultiTrackMixer
@@ -100,6 +101,20 @@ def _sort_stem_names(names: object) -> list[str]:
     return sorted(names, key=lambda s: (order.get(str(s).lower(), len(order)), str(s).lower()))  # type: ignore[arg-type]
 
 
+def _log_analysis_error(config: AppConfig) -> None:
+    """Append the current exception traceback to analysis_error.log for diagnostics."""
+    import traceback
+
+    try:
+        config.ensure_directories()
+        log_path = config.data_dir / "analysis_error.log"
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(traceback.format_exc())
+            fh.write("\n" + ("-" * 60) + "\n")
+    except Exception:
+        pass
+
+
 def _format_time(seconds: float) -> str:
     secs = max(0, int(seconds))
     return f"{secs // 60:02d}:{secs % 60:02d}"
@@ -131,6 +146,7 @@ def _extract_album_art_bytes(media_path: Path) -> Optional[bytes]:
             capture_output=True,
             timeout=FFPROBE_TIMEOUT_SECONDS,
             check=False,
+            **subprocess_no_window_kwargs(),
         )
         if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
             return tmp_path.read_bytes()
@@ -178,6 +194,7 @@ def _extract_track_metadata(media_path: Path) -> tuple[str, str]:
                 errors="replace",
                 timeout=FFPROBE_TIMEOUT_SECONDS,
                 check=False,
+                **subprocess_no_window_kwargs(),
             )
             info = proc.stderr or ""
             for key in ("title", "artist", "album"):
@@ -260,7 +277,7 @@ class SeparationWorker(QThread):
                 )
                 bpm, key, chords = analyze_track_features(track.cached_wav_path)
             except Exception:
-                pass
+                _log_analysis_error(self.config)
             self.finished_ok.emit((result, track.cached_wav_path, bpm, key, chords))
         except SeparationCancelledError:
             self.cancelled.emit()
@@ -1195,8 +1212,8 @@ class MainWindow(QMainWindow):
                 bpm, key, chords = analyze_track_features(wav_path)
                 self._analysis_ready.emit(bpm, key, chords)
             except Exception:
-                # librosa is optional; gracefully leave placeholders if not installed
-                pass
+                # librosa is optional; log failure for diagnostics and leave placeholders
+                _log_analysis_error(self.config)
 
         threading.Thread(target=_worker, daemon=True).start()
 

@@ -3,6 +3,16 @@
 
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
+import PyInstaller.building.utils as _pyi_utils
+import PyInstaller.archive.writers as _pyi_writers
+
+# Workaround for CPython 3.12.0 code.replace() bug: rewriting co_filename on
+# module-level code objects containing PEP 709 inlined comprehensions corrupts
+# localsplus handling (causing scipy.stats._distn_infrastructure line 370
+# `del obj` to raise NameError and breaking librosa BPM/key/chord detection).
+_noop_replace_filename = lambda code_object, filename: code_object
+_pyi_utils.replace_filename_in_code_object = _noop_replace_filename
+_pyi_writers.replace_filename_in_code_object = _noop_replace_filename
 
 ROOT = Path(SPECPATH).resolve().parent
 SRC = ROOT / "src"
@@ -121,7 +131,7 @@ a = Analysis(
     runtime_hooks=[],
     excludes=excludes,
     noarchive=False,
-    optimize=1,
+    optimize=0,
 )
 pyz = PYZ(a.pure)
 

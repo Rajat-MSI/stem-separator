@@ -6,6 +6,7 @@ import hashlib
 import math
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -80,6 +81,13 @@ class FileSizeLimitExceededError(AudioIngestionError):
             f"File size ({size_bytes / (1024 * 1024):.1f} MiB) exceeds the "
             f"{max_bytes / (1024 * 1024):.1f} MiB limit."
         )
+
+
+def subprocess_no_window_kwargs() -> dict[str, int]:
+    """Return subprocess kwargs that suppress console windows on Windows."""
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
 
 
 def validate_safe_media_path(path: Path) -> str:
@@ -171,6 +179,7 @@ def probe_duration(path: Path) -> Optional[float]:
                 errors="replace",
                 timeout=FFPROBE_TIMEOUT_SECONDS,
                 check=False,
+                **subprocess_no_window_kwargs(),
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 val = float(proc.stdout.strip())
@@ -275,6 +284,7 @@ def _decode_with_ffmpeg(
             errors="replace",
             timeout=FFMPEG_TIMEOUT_SECONDS,
             check=False,
+            **subprocess_no_window_kwargs(),
         )
     except subprocess.TimeoutExpired as exc:
         raise AudioDecodeError(

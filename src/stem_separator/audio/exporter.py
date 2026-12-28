@@ -13,6 +13,7 @@ import numpy as np
 from stem_separator.audio.ingestion import (
     FFMPEG_TIMEOUT_SECONDS,
     find_ffmpeg,
+    subprocess_no_window_kwargs,
     validate_safe_media_path,
 )
 from stem_separator.audio.mixer import MultiTrackMixer
@@ -105,6 +106,7 @@ def _encode_wav_to_mp3(source_wav: Path, target_mp3: Path) -> None:
             errors="replace",
             timeout=FFMPEG_TIMEOUT_SECONDS,
             check=False,
+            **subprocess_no_window_kwargs(),
         )
         if proc.returncode != 0 or not target_mp3.exists():
             raise ExportError(f"FFmpeg MP3 export failed: {(proc.stderr or '').strip()}")

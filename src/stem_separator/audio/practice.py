@@ -167,6 +167,7 @@ def transform_audio_ffmpeg(
     from stem_separator.audio.ingestion import (
         FFMPEG_TIMEOUT_SECONDS,
         find_ffmpeg,
+        subprocess_no_window_kwargs,
         validate_safe_media_path,
     )
 
@@ -213,6 +214,7 @@ def transform_audio_ffmpeg(
             errors="replace",
             timeout=FFMPEG_TIMEOUT_SECONDS,
             check=False,
+            **subprocess_no_window_kwargs(),
         )
         if proc.returncode != 0 or not out_path.exists():
             raise RuntimeError(f"FFmpeg DSP transform failed: {(proc.stderr or '').strip()}")

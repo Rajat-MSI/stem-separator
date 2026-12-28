@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "Stem Separator"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 
 # Audio ingestion constraints (SRS FR-1.2, FR-1.4)
 MAX_DURATION_SECONDS = 480.0  # 8 minutes strict ceiling

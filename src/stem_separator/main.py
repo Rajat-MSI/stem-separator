@@ -23,6 +23,25 @@ def _detect_bundled_models_dir() -> Path | None:
 
 
 def main() -> int:
+    if len(sys.argv) >= 4 and sys.argv[1] == "--verify-analysis":
+        import json
+        from stem_separator.core.extras import analyze_track_features
+
+        audio_path = Path(sys.argv[2])
+        out_path = Path(sys.argv[3])
+        bpm, key, chords = analyze_track_features(audio_path)
+        payload = {
+            "bpm": bpm,
+            "key": key,
+            "chord_count": len(chords),
+            "chords": [
+                {"start": c.start_seconds, "end": c.end_seconds, "chord": c.chord}
+                for c in chords
+            ],
+        }
+        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return 0
+
     config = AppConfig(bundled_models_dir=_detect_bundled_models_dir())
     config.ensure_directories()
 

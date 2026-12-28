@@ -2,7 +2,7 @@
 ; Universal ONNX Runtime + DirectML build (NVIDIA, AMD, Intel GPUs + CPU fallback)
 
 #define MyAppName "Stem Separator"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppPublisher "Rajat Sharma"
 #define MyAppURL "https://www.linkedin.com/in/sharmarajat532/"
 #define MyAppExeName "StemSeparator.exe"
